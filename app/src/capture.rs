@@ -164,6 +164,17 @@ pub fn self_test() {
     input.jump = true;
     player.step(1. / 60., &input, &[floor]);
     assert!(player.vel.y > 0.);
+    input.jump = false;
+    let mut gliding = Player::new(Vec3::Y * 20.);
+    gliding.vel.y = -25.;
+    for _ in 0..120 {
+        gliding.step_with_descent_limit(1. / 60., &input, &[floor], Some(3.));
+    }
+    assert!(
+        gliding.pos.y >= 13.99,
+        "umbrella failed to limit displacement"
+    );
+    assert!(gliding.vel.y >= -3.001);
     assert!(
         !plan
             .route(
@@ -190,11 +201,25 @@ pub fn self_test() {
                 .is_empty()
         );
     }
+    for destination in [
+        Vec3::new(-30., 0., -10.),
+        Vec3::new(0., 0., -28.),
+        Vec3::new(26.5, 0., -5.),
+        Vec3::new(25., 3.6, -6.),
+    ] {
+        assert!(
+            !plan
+                .route(crate::world::PLAYER_SPAWN, destination)
+                .is_empty(),
+            "expanded grounds are disconnected at {destination:?}"
+        );
+        assert_ne!(plan.room_at(destination), "Raven Brooks · Friendly Court");
+    }
     let mut clock = crate::atmosphere::WorldClock::default();
     clock.advance(clock.day_length);
     assert_eq!(clock.day, 2);
     println!(
-        "self-test ok · Bevy · {} pieces · {} colliders · {} rooms · six floors · day/night · 12-chamber underground labyrinth",
+        "self-test ok · Bevy · {} pieces · {} colliders · {} rooms · six floors · service grounds · umbrella glide · day/night · 12-chamber underground labyrinth",
         plan.pieces.len(),
         plan.colliders.len(),
         plan.rooms.len()

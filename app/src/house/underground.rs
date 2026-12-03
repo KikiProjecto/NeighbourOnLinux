@@ -10,6 +10,23 @@ use bevy::prelude::*;
 const HOLE_MIN: Vec2 = Vec2::new(-9.2, -9.6);
 const HOLE_MAX: Vec2 = Vec2::new(-6.8, -5.1);
 
+// Secret-route proposal and implementation contract:
+//
+// * Start on the ordinary southeast chamber lane (ROOMS[8], local x=+2.2,
+//   z=+2.2), walk west to the concealed alcove's offset entrance (0,+2.2),
+//   then continue south behind the fan to (0,+3.15).
+// * Two side rails and a back panel shape a 1.56 m-wide, 1.0 m-deep niche.
+//
+// The physical rails preserve every existing maze lane. A worn floor scratch,
+// offset grille, and conduit entering the fan shadow make the niche discoverable.
+const SECRET_ENTRY_LOCAL: Vec3 = Vec3::new(0., 0., 2.2);
+const SECRET_ALCOVE_LOCAL: Vec3 = Vec3::new(0., 0., 3.15);
+
+fn secret_route_points() -> [Vec3; 2] {
+    let room = ROOMS[8].center();
+    [room + SECRET_ENTRY_LOCAL, room + SECRET_ALCOVE_LOCAL]
+}
+
 /// Four solid rectangles leave an actual stair opening through soil, floor and ceiling.
 pub(super) fn slab_with_entrance(
     h: &mut HousePlan,
@@ -52,8 +69,8 @@ pub(super) fn build(h: &mut HousePlan) {
             Vec3::new(CELL * 2. - 0.3, HEIGHT, CELL * 2. - 0.3),
         );
     }
-    for z in 0..WIDTH {
-        for x in 0..WIDTH {
+    for (z, row) in maze.passages.iter().enumerate() {
+        for (x, &passages) in row.iter().enumerate() {
             let p = cell_center(x, z);
             h.block(
                 "Labyrinth concrete floor",
@@ -75,10 +92,10 @@ pub(super) fn build(h: &mut HousePlan) {
             if x == 0 {
                 wall(h, p + Vec3::new(-CELL * 0.5, 0., 0.), true, (x + z) % 3);
             }
-            if maze.passages[z][x] & 2 == 0 {
+            if passages & 2 == 0 {
                 wall(h, p + Vec3::new(CELL * 0.5, 0., 0.), true, (x + z) % 3);
             }
-            if maze.passages[z][x] & 4 == 0 {
+            if passages & 4 == 0 {
                 wall(h, p + Vec3::new(0., 0., CELL * 0.5), false, (x + z) % 3);
             }
             // Alternating overhead pipe runs give junctions scale and a direction to follow.
@@ -117,6 +134,7 @@ pub(super) fn build(h: &mut HousePlan) {
     for (index, room) in ROOMS.into_iter().enumerate() {
         furnish(h, index, room.center());
     }
+    secret_ventilation_route(h, ROOMS[8].center());
     for (index, room) in basement::CIRCUIT_ROOMS.into_iter().enumerate() {
         let p = basement::circuit_position(index);
         h.block(
@@ -197,6 +215,81 @@ pub(super) fn build(h: &mut HousePlan) {
         Yellow,
     );
     navigation(h, &maze);
+}
+
+/// A tucked-away maintenance niche behind the ventilation-room fan housing.
+///
+/// This shallow, railed alcove branches off the existing southeast lane. Its
+/// opening and interior both clear the standing player and the neighbor.
+fn secret_ventilation_route(h: &mut HousePlan, room: Vec3) {
+    let rail_center_y = HEIGHT * 0.5;
+
+    // Start the rails after the normal z=+2.2 room lane, so they never narrow
+    // or obstruct the established center-to-center maze route.
+    for x in [-0.85, 0.85] {
+        h.block(
+            if x < 0. {
+                "Ventilation secret passage west rail"
+            } else {
+                "Ventilation secret passage east rail"
+            },
+            room + Vec3::new(x, rail_center_y, 3.1),
+            Vec3::new(0.14, HEIGHT, 1.0),
+            Concrete,
+            true,
+        );
+    }
+    h.block(
+        "Ventilation secret alcove back",
+        room + Vec3::new(0., rail_center_y, 3.68),
+        Vec3::new(1.84, HEIGHT, 0.16),
+        Concrete,
+        true,
+    );
+
+    // The scuff continues away from the marked lane; a displaced grille and
+    // dead-ended conduit hint that the fan conceals a usable service recess.
+    h.deco(
+        "Ventilation maintenance floor scratch",
+        room + Vec3::new(0., 0.012, 2.45),
+        Vec3::new(0.045, 0.018, 0.72),
+        Black,
+    );
+    h.deco(
+        "Misaligned ventilation grille",
+        room + Vec3::new(0.82, 1.65, 2.74),
+        Vec3::new(0.035, 0.72, 0.46),
+        Metal,
+    );
+    h.deco(
+        "Ventilation grille shadow",
+        room + Vec3::new(0.795, 1.65, 2.74),
+        Vec3::new(0.018, 0.56, 0.34),
+        Black,
+    );
+    h.pipe(
+        room + Vec3::new(0., 2.78, 2.45),
+        room + Vec3::new(0., 2.78, 3.52),
+        0.045,
+        Metal,
+    );
+    h.deco(
+        "Hidden service panel",
+        room + Vec3::new(0., 1.55, 3.58),
+        Vec3::new(0.62, 1.55, 0.035),
+        DarkWood,
+    );
+    h.deco(
+        "Hidden service panel latch",
+        room + Vec3::new(0.2, 1.55, 3.61),
+        Vec3::new(0.08, 0.18, 0.035),
+        Yellow,
+    );
+    h.room(
+        "Ventilation · hidden service alcove",
+        room + Vec3::new(0., HEIGHT * 0.5, 3.15),
+        Vec3::new(1.56, HEIGHT, 1.02),
+    );
 }
 
 fn wall(h: &mut HousePlan, p: Vec3, vertical: bool, sector: usize) {
@@ -669,6 +762,15 @@ fn navigation(h: &mut HousePlan, maze: &Labyrinth) {
         previous = step;
     }
     h.link(previous, nodes[ENTRY.1][ENTRY.0]);
+
+    // Keep the secret route in the same graph as the maze. Linking its opening
+    // to the existing southeast room cell gives the neighbor a fair,
+    // reciprocal route without inventing a second navigation system.
+    let [entry, alcove] = secret_route_points();
+    let secret_entry = h.node(entry.with_y(FLOOR));
+    let secret_alcove = h.node(alcove.with_y(FLOOR));
+    h.link(nodes[10][1], secret_entry);
+    h.link(secret_entry, secret_alcove);
 }
 
 #[cfg(test)]
@@ -784,6 +886,90 @@ mod tests {
                 crate::game::can_interact(&player, target, &plan.colliders)
             });
             assert!(can_reach, "no clear approach to {target:?}");
+        }
+    }
+
+    #[test]
+    fn ventilation_secret_route_is_deterministic_and_reciprocal() {
+        let first = HousePlan::default();
+        let second = HousePlan::default();
+        let labels = [
+            "Ventilation secret passage west rail",
+            "Ventilation secret passage east rail",
+            "Ventilation secret alcove back",
+            "Misaligned ventilation grille",
+            "Hidden service panel",
+        ];
+        for label in labels {
+            let a: Vec<_> = first
+                .pieces
+                .iter()
+                .filter(|piece| piece.name == label)
+                .map(|piece| (piece.transform.translation, piece.transform.scale))
+                .collect();
+            let b: Vec<_> = second
+                .pieces
+                .iter()
+                .filter(|piece| piece.name == label)
+                .map(|piece| (piece.transform.translation, piece.transform.scale))
+                .collect();
+            assert_eq!(a, b, "secret geometry changed for {label}");
+            assert!(!a.is_empty(), "missing secret geometry {label}");
+        }
+
+        let [entry, alcove] = secret_route_points();
+        let ids: Vec<_> = [entry, alcove]
+            .into_iter()
+            .map(|point| {
+                first
+                    .navigation
+                    .iter()
+                    .position(|node| node.pos.distance_squared(point.with_y(FLOOR)) < 0.001)
+                    .expect("secret waypoint is in navigation graph")
+            })
+            .collect();
+        let room_lane = first
+            .navigation
+            .iter()
+            .position(|node| node.pos.distance_squared(cell_center(1, 10)) < 0.001)
+            .expect("the ventilation room lane is in navigation graph");
+        for pair in [[room_lane, ids[0]], [ids[0], ids[1]]] {
+            assert!(first.navigation[pair[0]].links.contains(&pair[1]));
+            assert!(first.navigation[pair[1]].links.contains(&pair[0]));
+        }
+
+        for (id, node) in first.navigation.iter().enumerate() {
+            for &next in &node.links {
+                assert!(first.navigation[next].links.contains(&id));
+            }
+        }
+    }
+
+    #[test]
+    fn ventilation_secret_route_has_standing_clearance_and_a_fair_discovery_route() {
+        let plan = HousePlan::default();
+        let [entry, alcove] = secret_route_points();
+        let room_lane = cell_center(1, 10);
+        let mut player = Player::new(room_lane);
+        walk(&mut player, entry, &plan.colliders);
+        walk(&mut player, alcove, &plan.colliders);
+        walk(&mut player, entry, &plan.colliders);
+        walk(&mut player, room_lane, &plan.colliders);
+        assert!(
+            !plan.route(PLAYER_SPAWN, alcove).is_empty(),
+            "the hidden alcove is not connected to the house route"
+        );
+
+        assert_eq!(plan.room_at(alcove), "Ventilation · hidden service alcove");
+        for point in [entry, alcove] {
+            let body = Aabb {
+                min: point + Vec3::new(-0.35, 0., -0.35),
+                max: point + Vec3::new(0.35, 1.8, 0.35),
+            };
+            assert!(
+                !plan.colliders.iter().any(|solid| body.overlaps(solid)),
+                "standing body does not fit at secret waypoint {point:?}"
+            );
         }
     }
 }

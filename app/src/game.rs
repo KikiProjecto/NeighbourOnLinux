@@ -23,14 +23,81 @@ pub enum GameSet {
     Interact,
     Presentation,
 }
+
+/// E handlers reserve the prompt even when merely aiming. Keep every E stage
+/// inside Interact so presentation and the separate crowbar input run afterward.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum InteractionSet {
+    Begin,
+    Core,
+    Basement,
+    Props,
+    Secrets,
+}
+
+/// Presentation observes the original edge after the selected E handler
+/// consumes it. Refreshed at the beginning of every interaction frame.
+#[derive(Resource, Default)]
+pub(crate) struct UseInput(pub bool);
+
+struct InteractionPlugin;
+impl Plugin for InteractionPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<UseInput>()
+            .configure_sets(
+                Update,
+                (
+                    InteractionSet::Begin,
+                    InteractionSet::Core,
+                    InteractionSet::Basement,
+                    InteractionSet::Props,
+                    InteractionSet::Secrets,
+                )
+                    .chain()
+                    .in_set(GameSet::Interact),
+            )
+            .add_systems(
+                Update,
+                (|mut session: ResMut<Session>,
+                  keys: Res<ButtonInput<KeyCode>>,
+                  mut use_input: ResMut<UseInput>| {
+                    session.prompt.clear();
+                    use_input.0 = keys.just_pressed(KeyCode::KeyE)
+                        && !session.paused
+                        && !session.in_scene
+                        && session.outcome == Outcome::Exploring;
+                })
+                .in_set(InteractionSet::Begin),
+            );
+    }
+}
+
+/// Each interaction plugin can also run alone, without a stale prompt or any
+/// dependency on plugin registration order or the rendering/input plugins.
+pub(crate) fn install_interactions(app: &mut App) {
+    if !app.is_plugin_added::<InteractionPlugin>() {
+        app.add_plugins(InteractionPlugin);
+    }
+}
+
+pub(crate) fn take_use_input(keys: &mut ButtonInput<KeyCode>) -> bool {
+    let pressed = keys.just_pressed(KeyCode::KeyE);
+    keys.clear_just_pressed(KeyCode::KeyE);
+    pressed
+}
+
 impl Plugin for NeighborhoodPlugin {
     fn build(&self, app: &mut App) {
+        install_interactions(app);
         app.init_resource::<HousePlan>()
             .init_resource::<CollisionWorld>()
             .init_resource::<Session>()
             .init_resource::<Inventory>()
             .init_resource::<PuzzleProgress>()
             .init_resource::<PlayerInput>()
+            .init_resource::<NewGameRequested>()
+            .init_resource::<RetryRequested>()
+            .init_resource::<crate::motion::EyeSmoothing>()
             .add_message::<SoundCue>()
             .add_systems(Startup, setup.in_set(GameSet::Setup))
             .add_systems(
@@ -55,11 +122,16 @@ impl Plugin for NeighborhoodPlugin {
                 Update,
                 (interact, ladder_controls, restart)
                     .chain()
-                    .in_set(GameSet::Interact),
+                    .in_set(InteractionSet::Core),
             )
             .add_systems(
                 Update,
-                (animate_mechanisms, sync_doors, sync_views)
+                (
+                    animate_mechanisms,
+                    sync_doors,
+                    sync_views,
+                    update_placement_preview,
+                )
                     .chain()
                     .after(GameSet::Interact)
                     .in_set(GameSet::Presentation),
@@ -77,6 +149,8 @@ pub enum Outcome {
 pub struct Session {
     pub outcome: Outcome,
     pub paused: bool,
+    /// Presentation temporarily owns the camera and freezes simulation.
+    pub in_scene: bool,
     pub flashlight: bool,
     pub attempts: u32,
     pub notice: String,
@@ -85,11 +159,17 @@ pub struct Session {
     pub footstep_in: f32,
     pub last_capture: Option<Vec3>,
 }
+/// One-shot UI request to reset the current run and start a fresh attempt.
+#[derive(Resource, Default)]
+pub struct NewGameRequested(pub bool);
+#[derive(Resource, Default)]
+pub struct RetryRequested(pub bool);
 impl Default for Session {
     fn default() -> Self {
         Self {
             outcome: Outcome::Exploring,
             paused: false,
+            in_scene: false,
             flashlight: true,
             attempts: 1,
             notice: "Something is behind the basement door. Don't let him hear you.".into(),
@@ -120,9 +200,24 @@ struct RunState<'w> {
     session: ResMut<'w, Session>,
 }
 #[derive(SystemParam)]
+struct RestartControls<'w> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    new_game: Option<ResMut<'w, NewGameRequested>>,
+    retry: Option<ResMut<'w, RetryRequested>>,
+    clock: Option<ResMut<'w, crate::atmosphere::WorldClock>>,
+    glass: Option<ResMut<'w, crate::glass::GlassState>>,
+    options: Option<Res<'w, LaunchOptions>>,
+}
+#[derive(SystemParam)]
+struct ViewState<'w> {
+    time: Res<'w, Time>,
+    fixed_time: Res<'w, Time<Fixed>>,
+    screen: Res<'w, crate::ui::AppScreen>,
+    eye_smoothing: ResMut<'w, crate::motion::EyeSmoothing>,
+}
+#[derive(SystemParam)]
 struct RawInput<'w> {
     keys: Res<'w, ButtonInput<KeyCode>>,
-    buttons: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
 }
 #[derive(SystemParam)]
@@ -136,12 +231,30 @@ struct StealthWorld<'w> {
     plan: Res<'w, HousePlan>,
     collision: Res<'w, CollisionWorld>,
     input: Res<'w, PlayerInput>,
+    weather: Option<Res<'w, crate::weather::WeatherState>>,
+}
+#[derive(SystemParam)]
+struct MovementState<'w> {
+    time: Res<'w, Time<Fixed>>,
+    inventory: Res<'w, Inventory>,
+    equipment: Option<Res<'w, crate::equipment::EquipmentState>>,
+    weather: Option<Res<'w, crate::weather::WeatherState>>,
+}
+#[derive(SystemParam)]
+struct PickupWorld<'w> {
+    time: Res<'w, Time<Fixed>>,
+    session: Res<'w, Session>,
+    collision: ResMut<'w, CollisionWorld>,
+    glass: Option<ResMut<'w, crate::glass::GlassState>>,
+    weather: Option<Res<'w, crate::weather::WeatherState>>,
 }
 
 #[derive(Component)]
 pub struct GameCamera;
 #[derive(Component)]
 struct Flashlight;
+#[derive(Component)]
+struct PlacementPreview;
 #[derive(Component)]
 struct Windmill {
     speed: f32,
@@ -190,7 +303,7 @@ impl Art {
     pub(crate) fn material(&self, paint: Paint) -> Handle<StandardMaterial> {
         self.paints[paint as usize].clone()
     }
-    fn mesh(&self, shape: Shape) -> Handle<Mesh> {
+    pub(crate) fn mesh(&self, shape: Shape) -> Handle<Mesh> {
         match shape {
             Shape::Box => self.cube.clone(),
             Shape::Sphere => self.sphere.clone(),
@@ -468,15 +581,29 @@ fn setup(
         (ItemKind::GreenKey, Vec3::new(-8., 8.3, -7.4)),
         (ItemKind::RedKey, Vec3::new(-10.4, 15.4, -8.6)),
         (ItemKind::Umbrella, Vec3::new(-4., 7.75, 3.)),
+        (ItemKind::Lighter, Vec3::new(-4.1, 1.14, 5.6)),
         (ItemKind::Box, Vec3::new(2.5, 0.38, 12.)),
         (ItemKind::Box, Vec3::new(-2.5, 0.38, 13.)),
         (ItemKind::Box, Vec3::new(3.7, 3.98, -1.)),
     ] {
         spawn_pickup(&mut commands, &art, kind, pos);
     }
+    commands.spawn((
+        Name::new("Careful placement footprint"),
+        PlacementPreview,
+        Mesh3d(art.cube.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgba(0.32, 0.92, 0.65, 0.22),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            ..default()
+        })),
+        Transform::default(),
+        Visibility::Hidden,
+    ));
     commands.insert_resource(art);
 }
-fn spawn_pickup(commands: &mut Commands, art: &Art, kind: ItemKind, pos: Vec3) {
+pub(crate) fn spawn_pickup(commands: &mut Commands, art: &Art, kind: ItemKind, pos: Vec3) {
     let root = commands
         .spawn((
             Name::new(kind.label()),
@@ -491,6 +618,141 @@ fn spawn_pickup(commands: &mut Commands, art: &Art, kind: ItemKind, pos: Vec3) {
         ))
         .id();
     match kind {
+        ItemKind::Bottle => {
+            art.child(
+                commands,
+                root,
+                Vec3::Y * -0.075,
+                Vec3::new(0.11, 0.47, 0.11),
+                Paint::Glass,
+                Shape::Cylinder,
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::Y * 0.21,
+                Vec3::new(0.045, 0.19, 0.045),
+                Paint::Glass,
+                Shape::Cylinder,
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::Y * 0.29,
+                Vec3::new(0.05, 0.04, 0.05),
+                Paint::Metal,
+                Shape::Cylinder,
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::Y * -0.04,
+                Vec3::new(0.112, 0.16, 0.112),
+                Paint::Cream,
+                Shape::Cylinder,
+            );
+        }
+        ItemKind::Ball => {
+            art.child(
+                commands,
+                root,
+                Vec3::ZERO,
+                Vec3::splat(0.21),
+                Paint::Orange,
+                Shape::Sphere,
+            );
+            for rotation in [
+                Quat::IDENTITY,
+                Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ] {
+                let seam = art.child(
+                    commands,
+                    root,
+                    Vec3::ZERO,
+                    Vec3::new(0.212, 0.018, 0.212),
+                    Paint::Black,
+                    Shape::Cylinder,
+                );
+                commands.entity(seam).insert(
+                    Transform::from_rotation(rotation).with_scale(Vec3::new(0.212, 0.018, 0.212)),
+                );
+            }
+        }
+        ItemKind::WateringCan => {
+            art.child(
+                commands,
+                root,
+                Vec3::new(-0.07, -0.015, 0.),
+                Vec3::new(0.18, 0.36, 0.17),
+                Paint::Teal,
+                Shape::Cylinder,
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::new(-0.07, 0.17, 0.),
+                Vec3::new(0.13, 0.035, 0.12),
+                Paint::DarkWood,
+                Shape::Cylinder,
+            );
+            let spout = art.child(
+                commands,
+                root,
+                Vec3::new(0.18, 0.035, 0.),
+                Vec3::new(0.06, 0.28, 0.06),
+                Paint::Teal,
+                Shape::Cylinder,
+            );
+            commands.entity(spout).insert(
+                Transform::from_xyz(0.18, 0.035, 0.)
+                    .with_rotation(Quat::from_rotation_z(-1.05))
+                    .with_scale(Vec3::new(0.06, 0.28, 0.06)),
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::new(-0.29, 0.005, 0.),
+                Vec3::new(0.045, 0.3, 0.045),
+                Paint::Metal,
+                Shape::Box,
+            );
+            for y in [-0.13, 0.14] {
+                art.child(
+                    commands,
+                    root,
+                    Vec3::new(-0.22, y, 0.),
+                    Vec3::new(0.17, 0.04, 0.05),
+                    Paint::Metal,
+                    Shape::Box,
+                );
+            }
+        }
+        ItemKind::Lighter => {
+            art.child(
+                commands,
+                root,
+                Vec3::Y * -0.02,
+                Vec3::new(0.11, 0.14, 0.055),
+                Paint::Red,
+                Shape::Box,
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::Y * 0.065,
+                Vec3::new(0.11, 0.05, 0.055),
+                Paint::Metal,
+                Shape::Box,
+            );
+            art.child(
+                commands,
+                root,
+                Vec3::new(0.025, 0.085, 0.),
+                Vec3::new(0.025, 0.025, 0.028),
+                Paint::Black,
+                Shape::Cylinder,
+            );
+        }
         ItemKind::Box => {
             art.child(
                 commands,
@@ -840,32 +1102,40 @@ fn basement_collider() -> Aabb {
 fn read_controls(
     raw: RawInput,
     run: RunState,
+    screen: Res<crate::ui::AppScreen>,
     mut input: ResMut<PlayerInput>,
     mut player: Query<&mut Player>,
     mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let RawInput {
-        keys,
-        buttons,
-        motion,
-    } = raw;
+    let RawInput { keys, motion } = raw;
     let RunState {
         options,
         mut session,
     } = run;
-    if keys.just_pressed(KeyCode::F10) {
+    if options.interactive() && keys.just_pressed(KeyCode::F10) {
         exit.write(AppExit::Success);
+    }
+    // Diagnostics own their camera/replay. Window creation may emit a large
+    // mouse delta, which must never alter an authored screenshot or inspection.
+    // The title/settings screens likewise keep gameplay input out of their UI.
+    if !options.interactive() || *screen != crate::ui::AppScreen::Gameplay || session.in_scene {
+        *input = PlayerInput::default();
+        if let Ok((_, mut cursor)) = windows.single_mut() {
+            cursor.grab_mode = CursorGrabMode::None;
+            cursor.visible = true;
+        }
+        return;
     }
     if keys.just_pressed(KeyCode::Escape) {
         session.paused = !session.paused;
     }
-    if buttons.just_pressed(MouseButton::Left) {
-        session.paused = false;
-    }
+    // The pause/title screens own their buttons. A blanket click-to-resume here
+    // would consume clicks before Bevy UI could handle Continue/Settings.
     if let Ok((window, mut cursor)) = windows.single_mut() {
         let grabbing = window.focused
             && !session.paused
+            && session.outcome == Outcome::Exploring
             && options.screenshot.is_none()
             && options.frames.is_none()
             && options.profile_encounter.is_none();
@@ -893,35 +1163,66 @@ fn read_controls(
     input.run = keys.pressed(KeyCode::ShiftLeft);
     input.crouch = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::KeyC);
     if let Ok(mut player) = player.single_mut() {
-        player.yaw -= motion.delta.x * 0.0023;
-        player.pitch = (player.pitch - motion.delta.y * 0.0023).clamp(-1.48, 1.48);
+        player.yaw -= motion.delta.x * 0.0023 * options.mouse_sensitivity;
+        let vertical = if options.invert_y { -1. } else { 1. };
+        player.pitch = (player.pitch
+            - motion.delta.y * 0.0023 * options.mouse_sensitivity * vertical)
+            .clamp(-1.48, 1.48);
     }
     if keys.just_pressed(KeyCode::KeyF) {
         session.flashlight = !session.flashlight;
     }
 }
 fn move_player(
-    time: Res<Time<Fixed>>,
+    state: MovementState,
     collision: Res<CollisionWorld>,
     run: RunState,
-    inventory: Res<Inventory>,
     mut input: ResMut<PlayerInput>,
     mut players: Query<&mut Player>,
     mut sound: MessageWriter<SoundCue>,
+    mut neighbors: Query<&mut Neighbor>,
 ) {
+    let MovementState {
+        time,
+        inventory,
+        equipment,
+        weather,
+    } = state;
     let RunState {
         options,
         mut session,
     } = run;
-    if session.paused || session.outcome != Outcome::Exploring || options.overview {
+    if session.paused
+        || session.in_scene
+        || session.outcome != Outcome::Exploring
+        || options.overview
+    {
         return;
     }
     let Ok(mut p) = players.single_mut() else {
         return;
     };
-    let dt = time.delta_secs();
-    let fall_speed = p.vel.y;
-    p.step(
+    let dt = crate::player::bounded_dt(time.delta_secs());
+    if dt == 0. {
+        return;
+    }
+    let gliding = inventory.umbrella
+        && inventory.carrying.is_none()
+        && equipment.as_ref().is_some_and(|state| state.umbrella_open);
+    let wind = weather.as_ref().map_or(Vec3::ZERO, |weather| {
+        exposed_gust(
+            weather.gust_at(p.pos),
+            p.eye() + Vec3::Y * 0.05,
+            &collision.solids,
+        ) * if p.on_ground {
+            0.12
+        } else if gliding {
+            0.65
+        } else {
+            0.25
+        }
+    });
+    p.step_with_wind(
         dt,
         &MoveInput {
             forward: input.forward,
@@ -932,14 +1233,25 @@ fn move_player(
             look: Vec2::ZERO,
         },
         &collision.solids,
+        gliding.then_some(3.),
+        wind,
     );
-    if p.on_ground && fall_speed < -6. {
-        sound.write(SoundCue::Impact(p.pos));
+    let edges = p.step_events();
+    if edges.jumped {
+        sound.write(SoundCue::Jump(p.pos));
+        for mut neighbor in &mut neighbors {
+            neighbor.hear(p.pos, 4., &collision.solids);
+        }
+    }
+    if let Some(speed) = edges.landing_speed {
+        sound.write(SoundCue::Land(p.pos, speed.min(40.)));
+        if speed > 4. {
+            for mut neighbor in &mut neighbors {
+                neighbor.hear(p.pos, (speed * 1.4).min(24.), &collision.solids);
+            }
+        }
     }
     input.jump = false;
-    if inventory.umbrella && input.run && p.vel.y < -3.0 {
-        p.vel.y = -3.0;
-    }
     if p.pos.y < -12. {
         p.pos = PLAYER_SPAWN;
         p.vel = Vec3::ZERO;
@@ -967,13 +1279,26 @@ fn move_neighbor(
         plan,
         collision,
         input,
+        weather,
     } = world;
-    if session.paused || session.outcome != Outcome::Exploring || options.overview {
+    if session.paused
+        || session.in_scene
+        || session.outcome != Outcome::Exploring
+        || options.overview
+    {
         return;
     }
     let (Ok(p), Ok(mut n)) = (players.single(), neighbors.single_mut()) else {
         return;
     };
+    let mask = weather
+        .as_ref()
+        .map_or(0., |weather| weather.rain * 0.6 + weather.wind * 0.15);
+    n.set_hearing_mask(if mask.is_finite() {
+        mask.clamp(0., 1.)
+    } else {
+        0.
+    });
     let dt = time.delta_secs();
     *noise_in -= dt;
     if input.run && p.vel.xz().length() > 2. && p.on_ground && *noise_in <= 0. {
@@ -981,7 +1306,7 @@ fn move_neighbor(
         *noise_in = 0.65;
     }
     let before = n.state;
-    if n.tick(dt, p, &plan, &collision.solids) {
+    if n.tick(dt, p, &plan, &collision) {
         session.outcome = Outcome::Caught;
         session.last_capture = Some(p.pos);
         sound.write(SoundCue::Caught);
@@ -1000,10 +1325,241 @@ pub(crate) fn can_interact(p: &Player, point: Vec3, collision: &[Aabb]) -> bool 
     // End just in front of the target so the target's own housing does not occlude it.
     line_of_sight(p.eye(), point - delta.normalize() * 0.28, collision)
 }
+
+const PICKUP_REACH: f32 = 2.8;
+const PLACE_GAP: f32 = 0.004;
+
+/// Weather reports wind speed. Reject invalid inputs and shelter beneath a roof
+/// before converting it to player drift or mass-dependent loose-object force.
+fn exposed_gust(gust: Vec3, position: Vec3, solids: &[Aabb]) -> Vec3 {
+    if !gust.is_finite()
+        || !position.is_finite()
+        || gust.length_squared() < 0.000001
+        || !line_of_sight(position, position + Vec3::Y * 36., solids)
+    {
+        return Vec3::ZERO;
+    }
+    gust.clamp_length_max(12.)
+}
+
+fn static_solids(collision: &CollisionWorld) -> &[Aabb] {
+    &collision.solids[..collision.static_count.min(collision.solids.len())]
+}
+
+fn sync_loose_solids(collision: &mut CollisionWorld) {
+    collision.solids.truncate(collision.static_count);
+    collision
+        .solids
+        .extend(collision.loose_boxes.iter().map(|(_, bounds)| *bounds));
+}
+
+/// The existing loose_boxes snapshot now includes every carryable prop.
+/// Rotated box/can silhouettes stay inside their conservative collision bounds.
+fn loose_bounds(kind: ItemKind, position: Vec3, rotation: Quat) -> Aabb {
+    let size = kind.size();
+    let size = if matches!(kind, ItemKind::Ball | ItemKind::Bottle) {
+        size
+    } else {
+        (rotation * Vec3::X).abs() * size.x
+            + (rotation * Vec3::Y).abs() * size.y
+            + (rotation * Vec3::Z).abs() * size.z
+    };
+    Aabb::from_center(position, size)
+}
+
+fn pickup_aim_distance(
+    p: &Player,
+    entity: Entity,
+    kind: ItemKind,
+    transform: &Transform,
+    collision: &CollisionWorld,
+) -> Option<f32> {
+    let eye = p.eye();
+    if eye.distance(transform.translation) > PICKUP_REACH + kind.size().length() * 0.5 {
+        return None;
+    }
+    let to = eye + p.forward() * PICKUP_REACH;
+    let mut bounds = loose_bounds(kind, transform.translation, transform.rotation);
+    // A small reticle tolerance makes thin keys and bottle necks usable.
+    bounds.min -= Vec3::splat(0.07);
+    bounds.max += Vec3::splat(0.07);
+    let hit = segment_hit(eye, to, &bounds)?;
+    let blocked = static_solids(collision)
+        .iter()
+        .chain(
+            collision
+                .loose_boxes
+                .iter()
+                .filter(|(other, _)| *other != entity)
+                .map(|(_, bounds)| bounds),
+        )
+        .any(|solid| segment_hit(eye, to, solid).is_some_and(|wall| wall < hit));
+    (!blocked).then_some(hit * PICKUP_REACH)
+}
+
+fn sweep_fraction(from: Vec3, to: Vec3, half: Vec3, solids: &[Aabb]) -> f32 {
+    solids
+        .iter()
+        .filter_map(|solid| {
+            let expanded = Aabb {
+                min: solid.min - half,
+                max: solid.max + half,
+            };
+            // Touching a supporting face while moving away is safe. The tiny inset
+            // avoids a zero-length hit caused only by float contact at the start.
+            let inset = Aabb {
+                min: expanded.min + Vec3::splat(0.0001),
+                max: expanded.max - Vec3::splat(0.0001),
+            };
+            segment_hit(from, to, &inset)
+        })
+        .fold(1., f32::min)
+}
+
+fn unobstructed_carry_position(
+    kind: ItemKind,
+    from: Vec3,
+    target: Vec3,
+    rotation: Quat,
+    solids: &[Aabb],
+) -> Vec3 {
+    let bounds = loose_bounds(kind, Vec3::ZERO, rotation);
+    let fraction = sweep_fraction(from, target, bounds.max, solids);
+    let margin = 0.003 / from.distance(target).max(0.003);
+    from.lerp(
+        target,
+        if fraction < 1. {
+            (fraction - margin).max(0.)
+        } else {
+            1.
+        },
+    )
+}
+
+fn safe_release(
+    p: &Player,
+    kind: ItemKind,
+    position: Vec3,
+    rotation: Quat,
+    solids: &[Aabb],
+    bodies: &[Aabb],
+) -> Result<Vec3, &'static str> {
+    let bounds = loose_bounds(kind, position, rotation);
+    if solids
+        .iter()
+        .chain(bodies)
+        .any(|solid| bounds.overlaps(solid))
+        || !line_of_sight(p.eye(), position, solids)
+    {
+        return Err("There is no room to release it here. Move away from the obstruction.");
+    }
+    Ok(position)
+}
+
+/// Cover the entire footprint with coplanar support rectangles, including seams
+/// between floor slabs. Sampling just a center or corners would allow overhangs.
+fn footprint_supported(bounds: &Aabb, solids: &[Aabb]) -> bool {
+    let supports: Vec<_> = solids
+        .iter()
+        .filter(|solid| {
+            (bounds.min.y - solid.max.y - PLACE_GAP).abs() < 0.01
+                && solid.max.x > bounds.min.x
+                && solid.min.x < bounds.max.x
+                && solid.max.z > bounds.min.z
+                && solid.min.z < bounds.max.z
+        })
+        .collect();
+    let mut edges = vec![bounds.min.x, bounds.max.x];
+    for support in &supports {
+        edges.push(support.min.x.clamp(bounds.min.x, bounds.max.x));
+        edges.push(support.max.x.clamp(bounds.min.x, bounds.max.x));
+    }
+    edges.sort_by(f32::total_cmp);
+    edges.dedup();
+    edges.windows(2).all(|edge| {
+        if edge[1] - edge[0] < 0.0001 {
+            return true;
+        }
+        let x = (edge[0] + edge[1]) * 0.5;
+        let mut intervals: Vec<_> = supports
+            .iter()
+            .filter(|solid| solid.min.x <= x && solid.max.x >= x)
+            .map(|solid| (solid.min.z, solid.max.z))
+            .collect();
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut covered = bounds.min.z;
+        for (start, end) in intervals {
+            if start > covered + 0.0001 {
+                break;
+            }
+            covered = covered.max(end);
+        }
+        covered >= bounds.max.z - 0.0001
+    })
+}
+
+fn careful_placement(
+    p: &Player,
+    kind: ItemKind,
+    held_position: Vec3,
+    held_rotation: Quat,
+    solids: &[Aabb],
+    bodies: &[Aabb],
+) -> Result<Vec3, &'static str> {
+    let eye = p.eye();
+    let end = eye + p.forward() * PICKUP_REACH;
+    let Some((distance, surface)) = solids
+        .iter()
+        .filter_map(|solid| segment_hit(eye, end, solid).map(|hit| (hit, solid)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        return Err("Aim at a nearby floor, tabletop, or box to place it.");
+    };
+    let hit = eye.lerp(end, distance);
+    if p.forward().y >= -0.001 || (hit.y - surface.max.y).abs() > 0.005 {
+        return Err("Aim at the top of a surface. The wall blocks this placement.");
+    }
+    let position = hit + Vec3::Y * (kind.size().y * 0.5 + PLACE_GAP);
+    let bounds = Aabb::from_center(position, kind.size());
+    if !footprint_supported(&bounds, solids) {
+        return Err("The whole base needs support. Aim farther from the edge.");
+    }
+    if solids
+        .iter()
+        .chain(bodies)
+        .any(|solid| bounds.overlaps(solid))
+    {
+        return Err("There is not enough clear space to place it here.");
+    }
+    // Check both the eye ray above and the whole object's route from the hands.
+    // A small object must not pass through a wall just because its center can.
+    let half = loose_bounds(kind, Vec3::ZERO, held_rotation)
+        .max
+        .max(kind.size() * 0.5);
+    if sweep_fraction(held_position, position, half, solids) < 1. {
+        // Lift before reaching across a table edge. Each leg still checks the
+        // entire object, so a clear eye ray cannot carry it through a wall.
+        let lift_y = held_position.y.max(position.y) + 0.08;
+        let raised_from = held_position.with_y(lift_y);
+        let raised_to = position.with_y(lift_y);
+        if [
+            (held_position, raised_from),
+            (raised_from, raised_to),
+            (raised_to, position),
+        ]
+        .into_iter()
+        .any(|(from, to)| sweep_fraction(from, to, half, solids) < 1.)
+        {
+            return Err("The path from your hands is blocked. Move closer to the surface.");
+        }
+    }
+    Ok(position)
+}
+
 fn interact(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     players: Query<&Player>,
-    collision: Res<CollisionWorld>,
+    mut collision: ResMut<CollisionWorld>,
     state: ProgressState,
     mut pickups: Query<(Entity, &mut Pickup, &mut Transform, &mut Visibility)>,
     mut neighbors: Query<&mut Neighbor>,
@@ -1015,79 +1571,161 @@ fn interact(
         mut progress,
     } = state;
     session.prompt.clear();
-    if session.paused || session.outcome != Outcome::Exploring {
+    if session.paused || session.in_scene || session.outcome != Outcome::Exploring {
         return;
     }
     let Ok(p) = players.single() else {
         return;
     };
-    if inventory.carrying.is_some()
-        && (keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::KeyG))
-    {
-        let throwing = keys.just_pressed(KeyCode::KeyG);
-        if let Some(held) = inventory.carrying.take()
-            && let Ok((_, mut item, mut tf, _)) = pickups.get_mut(held)
-        {
-            item.held = false;
-            tf.translation = p.eye() + p.forward() * 0.9;
-            item.velocity = p.forward() * if throwing { 12. } else { 1.8 }
-                + Vec3::Y * if throwing { 2. } else { 0. };
-            sound.write(SoundCue::Throw);
-        }
-        return;
-    }
-    for (entity, mut item, tf, mut visibility) in &mut pickups {
-        if item.held || *visibility == Visibility::Hidden {
-            continue;
-        }
-        if can_interact(
-            p,
-            tf.translation,
-            &collision.solids[..collision.static_count],
-        ) {
-            session.prompt = format!("[E] Pick up {}", item.kind.label());
-            if keys.just_pressed(KeyCode::KeyE) {
-                match item.kind {
-                    ItemKind::BlueKey | ItemKind::GreenKey | ItemKind::RedKey => {
-                        match item.kind {
-                            ItemKind::BlueKey => inventory.blue_key = true,
-                            ItemKind::GreenKey => inventory.green_key = true,
-                            _ => inventory.red_key = true,
+    // Update may run before the next fixed tick after a grab or a scene reset.
+    // Snapshot the actual props so targeting never sees the held object's old collider.
+    collision.loose_boxes.clear();
+    collision.loose_boxes.extend(
+        pickups
+            .iter()
+            .filter(|(_, item, _, visibility)| {
+                item.kind.is_carryable() && !item.held && **visibility != Visibility::Hidden
+            })
+            .map(|(entity, item, tf, _)| {
+                (entity, loose_bounds(item.kind, tf.translation, tf.rotation))
+            }),
+    );
+    sync_loose_solids(&mut collision);
+    let mut carry_prompt = String::new();
+    if let Some(held) = inventory.carrying {
+        if let Ok((_, mut item, mut tf, _)) = pickups.get_mut(held) {
+            let mut bodies = vec![p.aabb()];
+            bodies.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
+            let placement = careful_placement(
+                p,
+                item.kind,
+                tf.translation,
+                tf.rotation,
+                &collision.solids,
+                &bodies,
+            );
+            carry_prompt = if placement.is_ok() {
+                "[V] Place carefully · [Q] Drop · [G] Throw".into()
+            } else {
+                "[Q] Drop · [G] Throw".into()
+            };
+            let placing = keys.just_pressed(KeyCode::KeyV);
+            let throwing = keys.just_pressed(KeyCode::KeyG);
+            let dropping = keys.just_pressed(KeyCode::KeyQ);
+            if placing || throwing || dropping {
+                // Releasing (even a blocked attempt) owns this frame's input;
+                // E must not also operate a nearby control or re-grab the prop.
+                take_use_input(&mut keys);
+                let released = if placing {
+                    placement
+                } else {
+                    safe_release(
+                        p,
+                        item.kind,
+                        tf.translation,
+                        tf.rotation,
+                        &collision.solids,
+                        &bodies,
+                    )
+                };
+                match released {
+                    Ok(position) => {
+                        tf.translation = position;
+                        if placing {
+                            tf.rotation = Quat::IDENTITY;
                         }
-                        *visibility = Visibility::Hidden;
-                        session.tell(match item.kind {
-                            ItemKind::BlueKey => "Blue key: the archive door on floor 3.",
-                            ItemKind::GreenKey => "Green key: the greenhouse on floor 5.",
-                            _ => "Red key: the tower in the roof garden. The machinery is at the top.",
-                        });
-                    }
-                    ItemKind::Crowbar => {
-                        inventory.crowbar = true;
-                        *visibility = Visibility::Hidden;
-                        session.tell(
-                            "Crowbar collected. Find the windmill control at the top of the tower.",
-                        );
-                    }
-                    ItemKind::Umbrella => {
-                        inventory.umbrella = true;
-                        *visibility = Visibility::Hidden;
-                        session.tell(
-                            "Umbrella collected. Hold Shift while falling to slow your descent.",
-                        );
-                    }
-                    ItemKind::Box => {
-                        if inventory.carrying.is_none() {
-                            inventory.carrying = Some(entity);
-                            item.held = true;
+                        item.held = false;
+                        item.velocity = if throwing {
+                            let speed = (13.5 / item.kind.mass().sqrt()).clamp(8., 18.);
+                            p.forward() * speed + Vec3::Y * 1.2 + p.vel * 0.2
+                        } else if dropping {
+                            p.vel * 0.15
                         } else {
-                            session.tell("Your hands are full. Q to drop, G to throw.");
+                            Vec3::ZERO
+                        };
+                        inventory.carrying = None;
+                        collision
+                            .loose_boxes
+                            .push((held, loose_bounds(item.kind, position, tf.rotation)));
+                        sync_loose_solids(&mut collision);
+                        if throwing {
+                            sound.write(SoundCue::Throw);
+                        } else if placing {
+                            sound.write(SoundCue::Place(position));
                         }
+                    }
+                    Err(message) => session.tell(message),
+                }
+                session.prompt = carry_prompt;
+                return;
+            }
+        } else {
+            inventory.carrying = None;
+        }
+    }
+    let aimed = pickups
+        .iter()
+        .filter(|(_, item, _, visibility)| !item.held && **visibility != Visibility::Hidden)
+        .filter_map(|(entity, item, tf, _)| {
+            pickup_aim_distance(p, entity, item.kind, tf, &collision)
+                .map(|distance| (entity, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(entity, _)| entity);
+    if let Some(entity) = aimed
+        && let Ok((_, mut item, _, mut visibility)) = pickups.get_mut(entity)
+    {
+        session.prompt = format!("[E] Pick up {}", item.kind.label());
+        if take_use_input(&mut keys) {
+            match item.kind {
+                ItemKind::BlueKey | ItemKind::GreenKey | ItemKind::RedKey => {
+                    match item.kind {
+                        ItemKind::BlueKey => inventory.blue_key = true,
+                        ItemKind::GreenKey => inventory.green_key = true,
+                        _ => inventory.red_key = true,
+                    }
+                    *visibility = Visibility::Hidden;
+                    session.tell(match item.kind {
+                        ItemKind::BlueKey => "Blue key: the archive door on floor 3.",
+                        ItemKind::GreenKey => "Green key: the greenhouse on floor 5.",
+                        _ => "Red key: the tower in the roof garden. The machinery is at the top.",
+                    });
+                }
+                ItemKind::Crowbar => {
+                    inventory.crowbar = true;
+                    *visibility = Visibility::Hidden;
+                    session.tell(
+                        "Crowbar collected. Find the windmill control at the top of the tower.",
+                    );
+                }
+                ItemKind::Umbrella => {
+                    inventory.umbrella = true;
+                    *visibility = Visibility::Hidden;
+                    session.tell(
+                        "Umbrella collected. U opens or closes it; open it to glide down safely.",
+                    );
+                }
+                ItemKind::Lighter => {
+                    inventory.lighter = true;
+                    *visibility = Visibility::Hidden;
+                    session.tell("Lighter collected. L turns the flame on or off.");
+                }
+                ItemKind::Box | ItemKind::Bottle | ItemKind::Ball | ItemKind::WateringCan => {
+                    if inventory.carrying.is_none() {
+                        inventory.carrying = Some(entity);
+                        item.held = true;
+                        item.velocity = Vec3::ZERO;
+                        collision.loose_boxes.retain(|(other, _)| *other != entity);
+                        sync_loose_solids(&mut collision);
+                    } else {
+                        session.tell("Your hands are full. V to place, Q to drop, G to throw.");
+                        return;
                     }
                 }
-                sound.write(SoundCue::Pickup);
             }
-            return;
+            sound.write(SoundCue::Pickup);
         }
+        return;
     }
     for door in MysteryDoor::ALL {
         if door.is_open(&progress) {
@@ -1095,7 +1733,7 @@ fn interact(
         }
         if can_interact(p, door.center() + Vec3::Z * 0.5, &collision.solids) {
             session.prompt = format!("[E] Open {}", door.label());
-            if keys.just_pressed(KeyCode::KeyE) {
+            if take_use_input(&mut keys) {
                 match door.unlock(&mut progress, &inventory) {
                     Ok(message) => {
                         session.tell(message);
@@ -1125,7 +1763,7 @@ fn interact(
                 "[E] Switch off the generator"
             },
         ))
-    } else if can_interact(p, FREEZER + Vec3::Z * 0.9, &collision.solids) {
+    } else if can_interact(p, FREEZER + Vec3::Z, &collision.solids) {
         Some((
             2,
             if inventory.keycard {
@@ -1152,7 +1790,7 @@ fn interact(
     };
     if let Some((id, prompt)) = target {
         session.prompt = prompt.into();
-        if keys.just_pressed(KeyCode::KeyE) {
+        if take_use_input(&mut keys) {
             let result = match id {
                 0 => {
                     progress.windmill_stopped = true;
@@ -1191,84 +1829,292 @@ fn interact(
                 n.hear(p.pos, 12., &collision.solids);
             }
         }
+    } else {
+        session.prompt = carry_prompt;
     }
 }
 fn move_pickups(
-    time: Res<Time<Fixed>>,
+    world: PickupWorld,
     players: Query<&Player>,
-    collision: Res<CollisionWorld>,
     mut pickups: Query<(Entity, &mut Pickup, &mut Transform, &Visibility)>,
     mut neighbors: Query<&mut Neighbor>,
-    session: Res<Session>,
     mut sound: MessageWriter<SoundCue>,
+    mut solids: Local<Vec<Aabb>>,
 ) {
-    if session.paused || session.outcome != Outcome::Exploring {
+    let PickupWorld {
+        time,
+        session,
+        mut collision,
+        mut glass,
+        weather,
+    } = world;
+    if session.paused || session.in_scene || session.outcome != Outcome::Exploring {
         return;
     }
     let Ok(p) = players.single() else {
         return;
     };
-    let dt = time.delta_secs();
+    let dt = crate::player::bounded_dt(time.delta_secs());
+    if dt == 0. {
+        return;
+    }
+    solids.clear();
+    solids.extend_from_slice(static_solids(&collision));
+    let mut static_count = solids.len();
     for (entity, mut item, mut tf, visibility) in &mut pickups {
-        if item.kind != ItemKind::Box || *visibility == Visibility::Hidden {
+        if !item.kind.is_carryable() || *visibility == Visibility::Hidden {
             continue;
         }
+        solids.truncate(static_count);
+        solids.extend(
+            collision
+                .loose_boxes
+                .iter()
+                .filter(|(other, _)| *other != entity)
+                .map(|(_, bounds)| *bounds),
+        );
         if item.held {
             let right = Vec3::new(p.yaw.cos(), 0., -p.yaw.sin());
-            let target = p.eye() + p.forward() * 0.85 + right * 0.3 - Vec3::Y * 0.4;
-            tf.translation = tf.translation.lerp(target, 1. - (-18. * dt).exp());
-            tf.rotation = tf
+            let target = p.eye() + p.forward() * 0.45 + p.forward_flat() * 0.7 + right * 0.22
+                - Vec3::Y * 0.3;
+            let target = tf.translation.lerp(target, 1. - (-18. * dt).exp());
+            // Keep carried props upright. Can/box yaw is included in collision bounds.
+            let rotation = tf
                 .rotation
                 .slerp(Quat::from_rotation_y(p.yaw), 1. - (-16. * dt).exp());
+            let rotation_bounds = loose_bounds(item.kind, tf.translation, rotation);
+            if !solids.iter().any(|solid| rotation_bounds.overlaps(solid)) {
+                tf.rotation = rotation;
+            }
+            tf.translation = unobstructed_carry_position(
+                item.kind,
+                tf.translation,
+                target,
+                tf.rotation,
+                &solids,
+            );
+            item.velocity = Vec3::ZERO;
             continue;
         }
-        if item.velocity.length_squared() < 0.001 {
-            let support = Aabb::from_center(tf.translation - Vec3::Y * 0.02, Vec3::splat(0.64));
-            if collision.solids[..collision.static_count]
-                .iter()
-                .any(|c| support.overlaps(c))
-                || collision
-                    .loose_boxes
-                    .iter()
-                    .any(|(other, c)| *other != entity && support.overlaps(c))
-            {
+        solids.push(p.aabb());
+        solids.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
+        let mut position = tf.translation;
+        let mut rotation = tf.rotation;
+        if let Some(weather) = weather.as_deref() {
+            let force = exposed_gust(
+                weather.gust_at(position),
+                position + Vec3::Y * (item.kind.size().y * 0.5 + 0.05),
+                static_solids(&collision),
+            );
+            let mass_response = (1. / item.kind.mass().sqrt()).clamp(0.45, 2.);
+            item.velocity += force * mass_response * dt;
+        }
+        if let Some(glass) = glass.as_deref_mut() {
+            let velocity = item.velocity - Vec3::Y * (20. * dt);
+            let half = loose_bounds(item.kind, Vec3::ZERO, rotation).max;
+            if let Some(hit) = glass.shatter_sweep(
+                item.kind,
+                position,
+                position + velocity * dt,
+                half,
+                velocity,
+                &solids,
+            ) {
+                glass.apply_colliders(&mut collision);
+                crate::glass::emit_break(hit, &collision, &mut neighbors, &mut sound);
+                // Remove the pane before this same tick's prop collision solver.
+                solids.clear();
+                solids.extend_from_slice(static_solids(&collision));
+                static_count = solids.len();
+                solids.extend(
+                    collision
+                        .loose_boxes
+                        .iter()
+                        .filter(|(other, _)| *other != entity)
+                        .map(|(_, bounds)| *bounds),
+                );
+                solids.push(p.aabb());
+                solids.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
+            }
+        }
+        let impact = step_loose_body(
+            item.kind,
+            &mut position,
+            &mut rotation,
+            &mut item.velocity,
+            dt,
+            &solids,
+        );
+        tf.translation = position;
+        tf.rotation = rotation;
+        let loudness = (impact * (0.45 + item.kind.mass().sqrt() * 0.9)).min(26.);
+        if impact > 1.8 && loudness > 2.5 {
+            if let Ok(mut neighbor) = neighbors.single_mut() {
+                neighbor.hear(position, loudness, static_solids(&collision));
+            }
+            sound.write(SoundCue::Impact(position));
+        }
+        if tf.translation.y < -40. || !tf.translation.is_finite() || !item.velocity.is_finite() {
+            tf.translation = item.home;
+            tf.rotation = Quat::IDENTITY;
+            item.velocity = Vec3::ZERO;
+        }
+        let bounds = loose_bounds(item.kind, tf.translation, tf.rotation);
+        if let Some((_, old_bounds)) = collision
+            .loose_boxes
+            .iter_mut()
+            .find(|(other, _)| *other == entity)
+        {
+            *old_bounds = bounds;
+        } else {
+            collision.loose_boxes.push((entity, bounds));
+        }
+    }
+    sync_loose_solids(&mut collision);
+}
+
+fn prop_overlaps(kind: ItemKind, position: Vec3, rotation: Quat, solid: &Aabb) -> bool {
+    if kind == ItemKind::Ball {
+        let nearest = position.clamp(solid.min, solid.max);
+        position.distance_squared(nearest) < (kind.size().x * 0.5).powi(2)
+    } else {
+        loose_bounds(kind, position, rotation).overlaps(solid)
+    }
+}
+
+/// Return the strongest normal impact speed for sound/hearing. Substeps and
+/// independent axes let a bottle slide along a wall and a ball rebound off it.
+fn step_loose_body(
+    kind: ItemKind,
+    position: &mut Vec3,
+    rotation: &mut Quat,
+    velocity: &mut Vec3,
+    dt: f32,
+    solids: &[Aabb],
+) -> f32 {
+    let dt = crate::player::bounded_dt(dt);
+    if dt == 0. || !position.is_finite() || !velocity.is_finite() {
+        return 0.;
+    }
+    let supported = solids
+        .iter()
+        .any(|solid| prop_overlaps(kind, *position - Vec3::Y * 0.012, *rotation, solid));
+    if supported && velocity.length_squared() < 0.0004 {
+        *velocity = Vec3::ZERO;
+        return 0.;
+    }
+    velocity.y -= 20. * dt;
+    let min_extent = kind.size().min_element() * 0.4;
+    let steps = ((velocity.length() * dt / min_extent).ceil() as usize).clamp(1, 1024);
+    let tick = dt / steps as f32;
+    let half = loose_bounds(kind, Vec3::ZERO, *rotation).max;
+    let mut strongest: f32 = 0.;
+    let mut grounded = supported;
+    for _ in 0..steps {
+        for axis in [0, 2, 1] {
+            let amount = velocity[axis] * tick;
+            if amount.abs() < 0.000001 {
                 continue;
             }
-        }
-        item.velocity.y -= 20. * dt;
-        let steps = ((item.velocity.length() * dt / 0.12).ceil() as u32).max(1);
-        for _ in 0..steps {
-            let start = tf.translation;
-            let target = start + item.velocity * dt / steps as f32;
-            let bounds = Aabb::from_center(target, Vec3::splat(0.64));
-            if collision.solids[..collision.static_count]
-                .iter()
-                .any(|c| bounds.overlaps(c))
-                || collision
-                    .loose_boxes
-                    .iter()
-                    .any(|(other, c)| *other != entity && bounds.overlaps(c))
-            {
-                let loudness = item.velocity.length().min(22.);
-                item.velocity = Vec3::ZERO;
-                if loudness > 3. {
-                    if let Ok(mut n) = neighbors.single_mut() {
-                        n.hear(start, loudness, &collision.solids);
-                    }
-                    sound.write(SoundCue::Impact(start));
+            let mut next = *position;
+            next[axis] += amount;
+            let mut hit = false;
+            for solid in solids {
+                if !prop_overlaps(kind, next, *rotation, solid) {
+                    continue;
                 }
-                break;
+                let extent = if kind == ItemKind::Ball {
+                    let nearest = next.clamp(solid.min, solid.max);
+                    let mut offset = next - nearest;
+                    offset[axis] = 0.;
+                    (half.x * half.x - offset.length_squared()).max(0.).sqrt()
+                } else {
+                    half[axis]
+                };
+                next[axis] = if amount > 0. {
+                    next[axis].min(solid.min[axis] - extent - 0.001)
+                } else {
+                    next[axis].max(solid.max[axis] + extent + 0.001)
+                };
+                hit = true;
             }
-            tf.translation = target;
+            *position = next;
+            if hit {
+                let speed = velocity[axis].abs();
+                strongest = strongest.max(speed);
+                if axis == 1 && amount < 0. {
+                    grounded = true;
+                }
+                velocity[axis] = if speed < 1.3 {
+                    0.
+                } else {
+                    -velocity[axis] * kind.bounce()
+                };
+            }
         }
-        if tf.translation.y < -10. {
-            tf.translation = item.home;
-            item.velocity = Vec3::ZERO;
+    }
+    if grounded {
+        let friction = match kind {
+            ItemKind::Ball => 0.9,
+            ItemKind::Bottle => 3.5,
+            ItemKind::Box => 9.,
+            _ => 6.5,
+        };
+        let drag = (-friction * dt).exp();
+        velocity.x *= drag;
+        velocity.z *= drag;
+    }
+    let spin = kind.spin() * velocity.length().min(10.) * 0.18 * dt;
+    let next_rotation = *rotation * Quat::from_scaled_axis(spin);
+    if !solids
+        .iter()
+        .any(|solid| prop_overlaps(kind, *position, next_rotation, solid))
+    {
+        *rotation = next_rotation;
+    }
+    strongest
+}
+
+type PlacementPreviewFilter = (With<PlacementPreview>, Without<Pickup>);
+
+fn update_placement_preview(
+    session: Res<Session>,
+    inventory: Res<Inventory>,
+    collision: Res<CollisionWorld>,
+    players: Query<&Player>,
+    neighbors: Query<&Neighbor>,
+    pickups: Query<(Entity, &Pickup, &Transform, &Visibility), Without<PlacementPreview>>,
+    mut previews: Query<(&mut Transform, &mut Visibility), PlacementPreviewFilter>,
+) {
+    for (mut transform, mut visibility) in &mut previews {
+        *visibility = Visibility::Hidden;
+        if session.paused || session.in_scene || session.outcome != Outcome::Exploring {
+            continue;
+        }
+        let (Some(held), Ok(player)) = (inventory.carrying, players.single()) else {
+            continue;
+        };
+        let Ok((_, item, held_transform, _)) = pickups.get(held) else {
+            continue;
+        };
+        let mut bodies = vec![player.aabb()];
+        bodies.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
+        if let Ok(position) = careful_placement(
+            player,
+            item.kind,
+            held_transform.translation,
+            held_transform.rotation,
+            &collision.solids,
+            &bodies,
+        ) {
+            *transform = Transform::from_translation(position).with_scale(item.kind.size());
+            *visibility = Visibility::Inherited;
         }
     }
 }
+
 fn restart(
-    keys: Res<ButtonInput<KeyCode>>,
+    controls: RestartControls,
     state: ProgressState,
     plan: Res<HousePlan>,
     mut collision: ResMut<CollisionWorld>,
@@ -1276,16 +2122,42 @@ fn restart(
     mut neighbors: Query<&mut Neighbor>,
     mut pickups: Query<(&mut Pickup, &mut Transform, &mut Visibility)>,
 ) {
+    let RestartControls {
+        keys,
+        mut new_game,
+        mut retry,
+        mut clock,
+        mut glass,
+        options,
+    } = controls;
     let ProgressState {
         mut session,
         mut inventory,
         mut progress,
     } = state;
-    if !keys.just_pressed(KeyCode::KeyR) || session.outcome == Outcome::Exploring {
+    let requested = new_game.as_deref().is_some_and(|request| request.0);
+    let retry_requested = retry.as_deref().is_some_and(|request| request.0);
+    if (!keys.just_pressed(KeyCode::KeyR) && !requested && !retry_requested)
+        || (session.outcome == Outcome::Exploring && !requested)
+    {
         return;
     }
-    let memory = session.last_capture;
-    let attempts = session.attempts + 1;
+    if let Some(request) = new_game.as_deref_mut() {
+        request.0 = false;
+    }
+    if let Some(request) = retry.as_deref_mut() {
+        request.0 = false;
+    }
+    let memory = if requested {
+        None
+    } else {
+        session.last_capture
+    };
+    let attempts = session.attempts.saturating_add(1);
+    if requested && let Some(clock) = clock.as_deref_mut() {
+        clock.hour = options.as_ref().map_or(16.5, |options| options.start_hour);
+        clock.day = 1;
+    }
     *session = Session {
         attempts,
         last_capture: memory,
@@ -1293,7 +2165,10 @@ fn restart(
     };
     *inventory = Inventory::default();
     *progress = PuzzleProgress::default();
-    rebuild_static_collisions(&plan, &progress, &mut collision);
+    if let Some(glass) = glass.as_deref_mut() {
+        glass.synchronize_attempt(attempts);
+    }
+    rebuild_static_collisions_with_glass(&plan, &progress, &mut collision, glass.as_deref());
     if let Ok(mut p) = players.single_mut() {
         *p = Player::new(PLAYER_SPAWN);
         p.pitch = 0.25;
@@ -1320,7 +2195,7 @@ fn animate_mechanisms(
     mut rotors: Query<(&mut Windmill, &mut Transform)>,
     mut trains: Query<(&mut Train, &mut Transform), Without<Windmill>>,
 ) {
-    if session.paused || session.outcome != Outcome::Exploring {
+    if session.paused || session.in_scene || session.outcome != Outcome::Exploring {
         return;
     }
     let dt = time.delta_secs();
@@ -1387,7 +2262,7 @@ fn sync_doors(
             DoorVisual::Board => progress.boards_removed,
             DoorVisual::Locked(kind) => kind.is_open(&progress),
         };
-        if !session.paused {
+        if !session.paused && !session.in_scene {
             motion.amount +=
                 (f32::from(open) - motion.amount) * (1. - (-9. * time.delta_secs()).exp());
         }
@@ -1416,35 +2291,67 @@ fn sync_doors(
 
 type FlashlightView = (With<Flashlight>, Without<GameCamera>);
 fn sync_views(
-    time: Res<Time>,
-    fixed_time: Res<Time<Fixed>>,
+    view: ViewState,
     run: RunState,
     players: Query<(&Player, Option<&MotionHistory>)>,
     mut cameras: Query<&mut Transform, With<GameCamera>>,
     mut flashlights: Query<(&mut Transform, &mut SpotLight), FlashlightView>,
+    mut menu_time: Local<f32>,
 ) {
+    let ViewState {
+        time,
+        fixed_time,
+        screen,
+        mut eye_smoothing,
+    } = view;
     let RunState {
         options,
         mut session,
     } = run;
-    if !session.paused {
+    if !session.paused && !session.in_scene {
         session.notice_for = (session.notice_for - time.delta_secs()).max(0.);
     }
     let Ok((p, history)) = players.single() else {
         return;
     };
-    let rendered_pos = if session.paused || session.outcome != Outcome::Exploring {
-        p.pos
-    } else {
-        history.map_or(p.pos, |h| h.position(p.pos, fixed_time.overstep_fraction()))
-    };
-    let eye = rendered_pos + Vec3::Y * (p.eye().y - p.pos.y);
+    let rendered_pos =
+        if session.paused || session.in_scene || session.outcome != Outcome::Exploring {
+            p.pos
+        } else {
+            history.map_or(p.pos, |h| h.position(p.pos, fixed_time.overstep_fraction()))
+        };
+    let eye_height = eye_smoothing.offset(
+        p.eye().y - p.pos.y,
+        time.delta_secs(),
+        session.attempts,
+        session.paused || session.in_scene,
+        options.reduced_motion,
+    );
+    let eye = rendered_pos + Vec3::Y * eye_height;
+    if *screen != crate::ui::AppScreen::Gameplay {
+        *menu_time += time.delta_secs();
+    }
     for mut camera in &mut cameras {
         let transform = if let Some(view) = options.inspect {
             let (eye, target) = inspection_view(view);
             Transform::from_translation(eye).looking_at(target, Vec3::Y)
         } else if options.overview {
             Transform::from_xyz(-29., 16., 39.).looking_at(Vec3::new(-1., 14., -1.), Vec3::Y)
+        } else if *screen != crate::ui::AppScreen::Gameplay {
+            // A slow, quiet orbital establishing shot gives the title and
+            // settings screens a living backdrop without moving the player.
+            let phase = if options.reduced_motion {
+                0.
+            } else {
+                *menu_time * 0.075
+            };
+            let eye = Vec3::new(
+                -29. + phase.sin() * 2.2,
+                16.5 + phase.cos() * 0.35,
+                39. + phase.cos() * 1.7,
+            );
+            let target = Vec3::new(-1. + (phase * 0.5).sin() * 0.5, 13.5, -1.);
+            Transform::from_translation(eye).looking_at(target, Vec3::Y)
         } else {
             Transform::from_translation(eye).looking_to(p.forward(), Vec3::Y)
         };
@@ -1470,30 +2377,41 @@ fn rebuild_collisions(
     progress: Res<PuzzleProgress>,
     mut collision: ResMut<CollisionWorld>,
     pickups: Query<(Entity, &Pickup, &Transform, &Visibility)>,
+    session: Res<Session>,
+    mut glass: Option<ResMut<crate::glass::GlassState>>,
+    mut glass_revision: Local<Option<(u32, u64)>>,
 ) {
-    if progress.is_changed() || collision.static_count == 0 {
-        rebuild_static_collisions(&plan, &progress, &mut collision);
+    if let Some(glass) = glass.as_deref_mut() {
+        glass.synchronize_attempt(session.attempts);
+    }
+    let revision = glass
+        .as_ref()
+        .map(|glass| (session.attempts, glass.revision()));
+    if progress.is_changed() || collision.static_count == 0 || *glass_revision != revision {
+        rebuild_static_collisions_with_glass(&plan, &progress, &mut collision, glass.as_deref());
     } else {
         // The authored geometry and keyed doors are stable across ordinary
-        // fixed ticks. Keep that snapshot and replace only loose-box entries.
+        // fixed ticks. Keep that snapshot and replace the loose-prop entries.
         let static_count = collision.static_count;
         collision.solids.truncate(static_count);
         collision.loose_boxes.clear();
     }
+    *glass_revision = revision;
     for (entity, item, tf, visibility) in &pickups {
-        if item.kind == ItemKind::Box && !item.held && *visibility != Visibility::Hidden {
-            let bounds = Aabb::from_center(tf.translation, Vec3::splat(0.64));
+        if item.kind.is_carryable() && !item.held && *visibility != Visibility::Hidden {
+            let bounds = loose_bounds(item.kind, tf.translation, tf.rotation);
             collision.loose_boxes.push((entity, bounds));
             collision.solids.push(bounds);
         }
     }
 }
-fn rebuild_static_collisions(
+pub(crate) fn rebuild_static_collisions(
     plan: &HousePlan,
     progress: &PuzzleProgress,
     collision: &mut CollisionWorld,
 ) {
     collision.solids.clear();
+    collision.sight_transmitting.clear();
     collision.solids.extend_from_slice(&plan.colliders);
     if !progress.basement_open {
         collision.solids.push(basement_collider());
@@ -1508,15 +2426,33 @@ fn rebuild_static_collisions(
     collision.static_count = collision.solids.len();
     collision.loose_boxes.clear();
 }
+/// Glass is optional for standalone fixtures. Save/load can append the same
+/// overlay using glass::append_colliders(plan, snapshot, collision).
+pub(crate) fn rebuild_static_collisions_with_glass(
+    plan: &HousePlan,
+    progress: &PuzzleProgress,
+    collision: &mut CollisionWorld,
+    glass: Option<&crate::glass::GlassState>,
+) {
+    rebuild_static_collisions(plan, progress, collision);
+    if let Some(glass) = glass {
+        glass.apply_colliders(collision);
+    }
+}
 fn ladder_controls(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     progress: Res<PuzzleProgress>,
     collision: Res<CollisionWorld>,
     mut players: Query<&mut Player>,
     mut session: ResMut<Session>,
     mut sound: MessageWriter<SoundCue>,
 ) {
-    if !progress.tower_open || session.paused || session.outcome != Outcome::Exploring {
+    if !progress.tower_open
+        || session.paused
+        || session.in_scene
+        || session.outcome != Outcome::Exploring
+        || !session.prompt.is_empty()
+    {
         return;
     }
     let Ok(mut p) = players.single_mut() else {
@@ -1531,9 +2467,10 @@ fn ladder_controls(
             "[E] Climb up to the windmill machinery"
         }
         .into();
-        if keys.just_pressed(KeyCode::KeyE) {
-            p.pos = Vec3::new(1.8, if upper { 18.12 } else { 21.72 }, -6.2);
+        if take_use_input(&mut keys) {
+            p.pos = tower_landing(!upper);
             p.vel = Vec3::ZERO;
+            p.on_ground = false;
             session.tell(if upper {
                 "Back in the roof garden."
             } else {
@@ -1546,6 +2483,12 @@ fn ladder_controls(
 
 fn inspection_view(view: Inspection) -> (Vec3, Vec3) {
     match view {
+        Inspection::Glass => (Vec3::new(-7.2, 2.2, 11.6), Vec3::new(-9., 1.7, 8.)),
+        Inspection::Weather => (Vec3::new(-22., 5., -16.), Vec3::new(-43., 19., -39.)),
+        Inspection::ServiceGarden => (Vec3::new(-21., 2.7, 10.8), Vec3::new(-29., 1.25, -5.)),
+        Inspection::Garage => (Vec3::new(26.5, 2.6, 3.8), Vec3::new(28., 1.5, -8.8)),
+        Inspection::Courtyard => (Vec3::new(-15., 3., -17.8), Vec3::new(0., 1.7, -28.)),
+        Inspection::Equipment => (Vec3::new(-2., 1.65, 16.), Vec3::new(-2., 3., -2.)),
         Inspection::Basement => {
             let p = crate::basement::ROOMS[0].center();
             (
@@ -1580,6 +2523,830 @@ fn inspection_view(view: Inspection) -> (Vec3, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_controls_ignore_startup_mouse_and_keys_without_grabbing_or_pausing() {
+        for mode in 0..6 {
+            let mut options = LaunchOptions::default();
+            match mode {
+                0 => options.screenshot = Some("diagnostic.png".into()),
+                1 => options.frames = Some(180),
+                2 => options.inspect = Some(Inspection::Kitchen),
+                3 => options.profile_encounter = Some("diagnostic.csv".into()),
+                4 => options.overview = true,
+                _ => options.menu_preview = true,
+            }
+            let mut app = App::new();
+            app.insert_resource(options)
+                .insert_resource(crate::ui::AppScreen::Gameplay)
+                .init_resource::<Session>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<AccumulatedMouseMotion>()
+                .insert_resource(PlayerInput {
+                    forward: 1.,
+                    strafe: 1.,
+                    jump: true,
+                    run: true,
+                    crouch: true,
+                })
+                .add_message::<AppExit>()
+                .add_systems(Update, read_controls);
+            let mut player = Player::new(PLAYER_SPAWN);
+            player.yaw = 0.05;
+            player.pitch = 0.25;
+            let player = app.world_mut().spawn(player).id();
+            let window = app
+                .world_mut()
+                .spawn((
+                    Window {
+                        focused: false,
+                        ..default()
+                    },
+                    PrimaryWindow,
+                    CursorOptions {
+                        grab_mode: CursorGrabMode::Locked,
+                        visible: false,
+                        ..default()
+                    },
+                ))
+                .id();
+            app.world_mut()
+                .resource_mut::<AccumulatedMouseMotion>()
+                .delta = Vec2::new(32000., -24000.);
+            for key in [
+                KeyCode::KeyW,
+                KeyCode::KeyD,
+                KeyCode::Space,
+                KeyCode::ShiftLeft,
+                KeyCode::KeyC,
+                KeyCode::KeyF,
+                KeyCode::Escape,
+                KeyCode::F10,
+            ] {
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(key);
+            }
+            app.update();
+            let player = app.world().get::<Player>(player).unwrap();
+            assert_eq!(
+                (player.yaw, player.pitch),
+                (0.05, 0.25),
+                "diagnostic {mode} consumed OS mouse motion"
+            );
+            let input = app.world().resource::<PlayerInput>();
+            assert_eq!((input.forward, input.strafe), (0., 0.));
+            assert!(!input.jump && !input.run && !input.crouch);
+            let session = app.world().resource::<Session>();
+            assert!(!session.paused && session.flashlight);
+            let cursor = app.world().get::<CursorOptions>(window).unwrap();
+            assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+            assert!(cursor.visible);
+        }
+    }
+
+    fn aim(player: &mut Player, target: Vec3) {
+        let direction = (target - player.eye()).normalize();
+        player.yaw = (-direction.x).atan2(-direction.z);
+        player.pitch = direction.y.asin();
+    }
+
+    fn loose_app(solids: &[Aabb]) -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Session>()
+            .init_resource::<Inventory>()
+            .init_resource::<PuzzleProgress>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(CollisionWorld {
+                solids: solids.to_vec(),
+                static_count: solids.len(),
+                ..default()
+            })
+            .add_message::<SoundCue>()
+            .add_systems(Update, interact);
+        let player = app.world_mut().spawn(Player::new(Vec3::ZERO)).id();
+        (app, player)
+    }
+
+    fn loose_item(app: &mut App, kind: ItemKind, position: Vec3, held: bool) -> Entity {
+        let entity = app
+            .world_mut()
+            .spawn((
+                Pickup {
+                    kind,
+                    home: position,
+                    velocity: Vec3::ZERO,
+                    held,
+                },
+                Transform::from_translation(position),
+                Visibility::Inherited,
+            ))
+            .id();
+        if held {
+            app.world_mut().resource_mut::<Inventory>().carrying = Some(entity);
+        }
+        entity
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    fn flat_floor() -> Aabb {
+        Aabb::from_center(Vec3::new(0., -0.25, 0.), Vec3::new(10., 0.5, 10.))
+    }
+
+    #[test]
+    fn grab_selects_the_closest_reticle_hit_and_immediately_removes_its_collision() {
+        let (mut app, _) = loose_app(&[]);
+        let far = loose_item(&mut app, ItemKind::Box, Vec3::new(0., 1.65, -2.2), false);
+        let near = loose_item(&mut app, ItemKind::Bottle, Vec3::new(0., 1.65, -1.1), false);
+        let side = loose_item(&mut app, ItemKind::Ball, Vec3::new(0.7, 1.65, -0.8), false);
+        press(&mut app, KeyCode::KeyE);
+        assert_eq!(app.world().resource::<Inventory>().carrying, Some(near));
+        assert!(app.world().get::<Pickup>(near).unwrap().held);
+        assert!(!app.world().get::<Pickup>(far).unwrap().held);
+        let collision = app.world().resource::<CollisionWorld>();
+        assert!(
+            !collision
+                .loose_boxes
+                .iter()
+                .any(|(entity, _)| *entity == near)
+        );
+        assert!(
+            collision
+                .loose_boxes
+                .iter()
+                .any(|(entity, _)| *entity == side)
+        );
+        assert_eq!(collision.solids.len(), 2);
+    }
+
+    #[test]
+    fn grab_cannot_reach_through_a_thin_wall() {
+        let wall = Aabb::from_center(Vec3::new(0., 1.5, -0.7), Vec3::new(3., 3., 0.04));
+        let (mut app, _) = loose_app(&[wall]);
+        let item = loose_item(&mut app, ItemKind::Bottle, Vec3::new(0., 1.65, -1.2), false);
+        press(&mut app, KeyCode::KeyE);
+        assert!(app.world().resource::<Inventory>().carrying.is_none());
+        assert!(!app.world().get::<Pickup>(item).unwrap().held);
+        assert!(app.world().resource::<Session>().prompt.is_empty());
+    }
+
+    #[test]
+    fn careful_place_releases_at_rest_and_boxes_stack_with_full_support() {
+        let (mut app, player) = loose_app(&[flat_floor()]);
+        let lower = loose_item(&mut app, ItemKind::Box, Vec3::new(0., 1.3, -0.9), true);
+        aim(
+            &mut app.world_mut().get_mut::<Player>(player).unwrap(),
+            Vec3::new(0., 0., -1.5),
+        );
+        press(&mut app, KeyCode::KeyV);
+        assert!(app.world().resource::<Inventory>().carrying.is_none());
+        let lower_pos = app.world().get::<Transform>(lower).unwrap().translation;
+        assert!((lower_pos.y - 0.32 - PLACE_GAP).abs() < 0.0001);
+        assert!(!app.world().get::<Pickup>(lower).unwrap().held);
+        assert_eq!(
+            app.world().get::<Pickup>(lower).unwrap().velocity,
+            Vec3::ZERO
+        );
+        let upper = loose_item(&mut app, ItemKind::Box, Vec3::new(0., 1.4, -0.9), true);
+        aim(
+            &mut app.world_mut().get_mut::<Player>(player).unwrap(),
+            lower_pos + Vec3::Y * 0.32,
+        );
+        press(&mut app, KeyCode::KeyV);
+        assert!(app.world().resource::<Inventory>().carrying.is_none());
+        let mut position = app.world().get::<Transform>(upper).unwrap().translation;
+        assert!((position.y - lower_pos.y - 0.64 - PLACE_GAP).abs() < 0.0001);
+        let placed = position;
+        let mut velocity = Vec3::ZERO;
+        let mut rotation = Quat::IDENTITY;
+        for _ in 0..120 {
+            step_loose_body(
+                ItemKind::Box,
+                &mut position,
+                &mut rotation,
+                &mut velocity,
+                1. / 60.,
+                &[flat_floor(), Pickup::box_bounds_at(lower_pos)],
+            );
+        }
+        assert_eq!(position, placed);
+        assert_eq!(velocity, Vec3::ZERO);
+    }
+
+    #[test]
+    fn invalid_edge_and_wall_placements_preserve_the_held_item() {
+        let table = Aabb::from_center(Vec3::new(0., 0.4, -1.5), Vec3::new(0.8, 0.8, 0.8));
+        let (mut app, player) = loose_app(&[flat_floor(), table]);
+        let held = loose_item(&mut app, ItemKind::Box, Vec3::new(0., 1.3, -0.8), true);
+        let before = *app.world().get::<Transform>(held).unwrap();
+        aim(
+            &mut app.world_mut().get_mut::<Player>(player).unwrap(),
+            Vec3::new(0.35, 0.8, -1.5),
+        );
+        press(&mut app, KeyCode::KeyV);
+        assert_eq!(app.world().resource::<Inventory>().carrying, Some(held));
+        assert_eq!(*app.world().get::<Transform>(held).unwrap(), before);
+        assert!(app.world().get::<Pickup>(held).unwrap().held);
+        assert!(app.world().resource::<Session>().notice.contains("support"));
+        let wall = Aabb::from_center(Vec3::new(0., 1.5, -1.), Vec3::new(3., 3., 0.04));
+        {
+            let mut collision = app.world_mut().resource_mut::<CollisionWorld>();
+            collision.solids.push(wall);
+            collision.static_count += 1;
+        }
+        aim(
+            &mut app.world_mut().get_mut::<Player>(player).unwrap(),
+            Vec3::new(0., 0.8, -1.5),
+        );
+        press(&mut app, KeyCode::KeyV);
+        assert_eq!(app.world().resource::<Inventory>().carrying, Some(held));
+        assert_eq!(*app.world().get::<Transform>(held).unwrap(), before);
+        assert!(app.world().resource::<Session>().notice.contains("wall"));
+    }
+
+    #[test]
+    fn careful_place_can_lift_a_box_over_a_clear_table_edge() {
+        let table = Aabb::from_center(Vec3::new(0., 0.54, -2.), Vec3::new(2., 1.08, 1.2));
+        let mut player = Player::new(Vec3::ZERO);
+        aim(&mut player, Vec3::new(0., 1.08, -2.));
+        let held = Vec3::new(0., 1.22, -1.07);
+        let placed = careful_placement(
+            &player,
+            ItemKind::Box,
+            held,
+            Quat::IDENTITY,
+            &[flat_floor(), table],
+            &[player.aabb()],
+        )
+        .expect("lift over the table edge");
+        assert!((placed.y - 1.08 - 0.32 - PLACE_GAP).abs() < 0.0001);
+        assert!(!Pickup::box_bounds_at(placed).overlaps(&table));
+    }
+
+    #[test]
+    fn placement_checks_the_whole_objects_path_and_player_clearance() {
+        let mut player = Player::new(Vec3::ZERO);
+        aim(&mut player, Vec3::new(0., 0., -1.6));
+        let held = Vec3::new(0.7, 1.3, -0.6);
+        let post = Aabb::from_center(Vec3::new(0.35, 0.8, -1.2), Vec3::new(0.08, 1.6, 0.08));
+        assert!(
+            careful_placement(
+                &player,
+                ItemKind::Box,
+                held,
+                Quat::IDENTITY,
+                &[flat_floor()],
+                &[player.aabb()]
+            )
+            .is_ok()
+        );
+        assert!(
+            careful_placement(
+                &player,
+                ItemKind::Box,
+                held,
+                Quat::IDENTITY,
+                &[flat_floor(), post],
+                &[player.aabb()]
+            )
+            .is_err()
+        );
+        aim(&mut player, Vec3::new(0., 0., -0.15));
+        assert!(
+            careful_placement(
+                &player,
+                ItemKind::Box,
+                held,
+                Quat::IDENTITY,
+                &[flat_floor()],
+                &[player.aabb()]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn drop_and_throw_reject_player_penetration_and_releasing_through_walls() {
+        let (mut app, player) = loose_app(&[]);
+        let held = loose_item(&mut app, ItemKind::Ball, Vec3::new(0., 1.4, -0.1), true);
+        press(&mut app, KeyCode::KeyQ);
+        assert_eq!(app.world().resource::<Inventory>().carrying, Some(held));
+        app.world_mut()
+            .get_mut::<Transform>(held)
+            .unwrap()
+            .translation = Vec3::new(0., 1.4, -1.);
+        {
+            let mut collision = app.world_mut().resource_mut::<CollisionWorld>();
+            collision.solids.push(Aabb::from_center(
+                Vec3::new(0., 1.5, -0.6),
+                Vec3::new(3., 3., 0.04),
+            ));
+            collision.static_count = 1;
+        }
+        press(&mut app, KeyCode::KeyG);
+        assert_eq!(app.world().resource::<Inventory>().carrying, Some(held));
+        assert_eq!(
+            app.world().get::<Pickup>(held).unwrap().velocity,
+            Vec3::ZERO
+        );
+        app.world_mut()
+            .get_mut::<Transform>(held)
+            .unwrap()
+            .translation = Vec3::new(1.4, 1.4, 0.);
+        press(&mut app, KeyCode::KeyG);
+        assert!(app.world().resource::<Inventory>().carrying.is_none());
+        let pickup = app.world().get::<Pickup>(held).unwrap();
+        assert!(!pickup.held && pickup.velocity.z < -15.);
+        assert!(
+            !pickup
+                .bounds_at(app.world().get::<Transform>(held).unwrap().translation)
+                .overlaps(&app.world().get::<Player>(player).unwrap().aabb())
+        );
+        let dropped = Vec3::new(-1.4, 1.4, 0.);
+        let bottle = loose_item(&mut app, ItemKind::Bottle, dropped, true);
+        press(&mut app, KeyCode::KeyQ);
+        assert!(app.world().resource::<Inventory>().carrying.is_none());
+        assert_eq!(
+            app.world().get::<Pickup>(bottle).unwrap().velocity,
+            Vec3::ZERO
+        );
+        assert_eq!(
+            app.world().get::<Transform>(bottle).unwrap().translation,
+            dropped
+        );
+    }
+
+    #[test]
+    fn carrying_sweeps_the_full_bounds_without_tunneling_through_a_thin_wall() {
+        let wall = Aabb::from_center(Vec3::new(0., 1.5, -1.2), Vec3::new(3., 3., 0.02));
+        let from = Vec3::new(0., 1.3, -0.4);
+        let position = unobstructed_carry_position(
+            ItemKind::Box,
+            from,
+            Vec3::new(0., 1.3, -5.),
+            Quat::IDENTITY,
+            &[wall],
+        );
+        assert!(position.z < from.z && position.z > -0.88);
+        assert!(!Pickup::box_bounds_at(position).overlaps(&wall));
+    }
+
+    #[test]
+    fn footprint_support_covers_seams_but_rejects_an_interior_hole() {
+        let bounds = Aabb::from_center(Vec3::new(0., 0.324, 0.), ItemKind::Box.size());
+        let left = Aabb {
+            min: Vec3::new(-1., -0.2, -1.),
+            max: Vec3::new(0., 0., 1.),
+        };
+        let right = Aabb {
+            min: Vec3::new(0., -0.2, -1.),
+            max: Vec3::new(1., 0., 1.),
+        };
+        assert!(footprint_supported(&bounds, &[left, right]));
+        let mut left_with_gap = left;
+        left_with_gap.max.x = -0.04;
+        let mut right_with_gap = right;
+        right_with_gap.min.x = 0.04;
+        assert!(!footprint_supported(
+            &bounds,
+            &[left_with_gap, right_with_gap]
+        ));
+    }
+
+    #[test]
+    fn small_bottle_passes_a_gap_that_blocks_a_box_and_ball() {
+        let solids = [
+            Aabb {
+                min: Vec3::new(-2., -1., -3.),
+                max: Vec3::new(-0.17, 3., -0.5),
+            },
+            Aabb {
+                min: Vec3::new(0.17, -1., -3.),
+                max: Vec3::new(2., 3., -0.5),
+            },
+        ];
+        for kind in [
+            ItemKind::Bottle,
+            ItemKind::Box,
+            ItemKind::Ball,
+            ItemKind::WateringCan,
+        ] {
+            let mut position = Vec3::new(0., 1., -0.05);
+            let mut velocity = Vec3::new(0., 0., -12.);
+            let mut rotation = Quat::IDENTITY;
+            step_loose_body(
+                kind,
+                &mut position,
+                &mut rotation,
+                &mut velocity,
+                0.1,
+                &solids,
+            );
+            if kind == ItemKind::Bottle {
+                assert!(position.z < -1.);
+            } else {
+                assert!(
+                    position.z > -0.5,
+                    "{kind:?} tunneled into the gap: {position:?}"
+                );
+            }
+            assert!(!solids.iter().any(|solid| prop_overlaps(
+                kind,
+                position,
+                Quat::IDENTITY,
+                solid
+            )));
+        }
+    }
+
+    #[test]
+    fn ball_has_spherical_corner_collision_and_a_stronger_rebound_than_a_box() {
+        let corner = Aabb {
+            min: Vec3::splat(-1.),
+            max: Vec3::ZERO,
+        };
+        let grazing = Vec3::new(0.16, 0.16, 0.);
+        assert!(!prop_overlaps(
+            ItemKind::Ball,
+            grazing,
+            Quat::IDENTITY,
+            &corner
+        ));
+        assert!(prop_overlaps(
+            ItemKind::Box,
+            grazing,
+            Quat::IDENTITY,
+            &corner
+        ));
+        let wall = Aabb::from_center(Vec3::new(1., 1., 0.), Vec3::new(0.04, 6., 6.));
+        for kind in [ItemKind::Ball, ItemKind::Box] {
+            let mut position = Vec3::Y;
+            let mut velocity = Vec3::X * 12.;
+            let mut rotation = Quat::IDENTITY;
+            let impact = step_loose_body(
+                kind,
+                &mut position,
+                &mut rotation,
+                &mut velocity,
+                0.1,
+                &[wall],
+            );
+            assert!(impact >= 12.);
+            assert!(velocity.x < 0.);
+            if kind == ItemKind::Ball {
+                assert!(velocity.x < -8.);
+            } else {
+                assert!(velocity.x > -2.);
+            }
+            assert!(!prop_overlaps(kind, position, Quat::IDENTITY, &wall));
+        }
+    }
+
+    #[test]
+    fn real_move_player_uses_open_equipment_state_and_works_without_the_resource() {
+        let mut app = App::new();
+        app.init_resource::<Time<Fixed>>()
+            .init_resource::<CollisionWorld>()
+            .init_resource::<LaunchOptions>()
+            .init_resource::<Session>()
+            .init_resource::<Inventory>()
+            .init_resource::<PlayerInput>()
+            .add_message::<SoundCue>()
+            .add_systems(Update, move_player);
+        app.world_mut()
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+        app.world_mut().resource_mut::<Inventory>().umbrella = true;
+        app.world_mut().resource_mut::<PlayerInput>().run = true;
+        let mut body = Player::new(Vec3::Y * 20.);
+        body.vel.y = -12.;
+        let player = app.world_mut().spawn(body).id();
+        app.update();
+        let after_normal = app.world().get::<Player>(player).unwrap().pos.y;
+        assert!(
+            20. - after_normal > 0.2,
+            "Shift must not deploy an absent umbrella state"
+        );
+        app.init_resource::<crate::equipment::EquipmentState>();
+        app.world_mut()
+            .resource_mut::<crate::equipment::EquipmentState>()
+            .umbrella_open = true;
+        app.world_mut().resource_mut::<PlayerInput>().run = false;
+        app.update();
+        let after_glide = app.world().get::<Player>(player).unwrap().pos.y;
+        assert!((after_normal - after_glide - 0.05).abs() < 0.00001);
+        assert_eq!(app.world().get::<Player>(player).unwrap().vel.y, -3.);
+        app.world_mut()
+            .resource_mut::<crate::equipment::EquipmentState>()
+            .umbrella_open = false;
+        app.update();
+        assert!(after_glide - app.world().get::<Player>(player).unwrap().pos.y > 0.05);
+        app.world_mut()
+            .resource_mut::<crate::equipment::EquipmentState>()
+            .umbrella_open = true;
+        for in_scene in [false, true] {
+            {
+                let mut session = app.world_mut().resource_mut::<Session>();
+                session.paused = !in_scene;
+                session.in_scene = in_scene;
+            }
+            let before = app.world().get::<Player>(player).unwrap().pos;
+            let speed = app.world().get::<Player>(player).unwrap().vel;
+            app.update();
+            let body = app.world().get::<Player>(player).unwrap();
+            assert_eq!(body.pos, before);
+            assert_eq!(body.vel, speed);
+        }
+    }
+
+    #[test]
+    fn pause_and_scenes_freeze_loose_actions() {
+        for in_scene in [false, true] {
+            let (mut app, _) = loose_app(&[flat_floor()]);
+            let held = loose_item(&mut app, ItemKind::Box, Vec3::new(0., 1.3, -1.), true);
+            {
+                let mut session = app.world_mut().resource_mut::<Session>();
+                session.paused = !in_scene;
+                session.in_scene = in_scene;
+            }
+            for key in [KeyCode::KeyV, KeyCode::KeyQ, KeyCode::KeyG] {
+                press(&mut app, key);
+            }
+            assert_eq!(app.world().resource::<Inventory>().carrying, Some(held));
+            assert!(app.world().get::<Pickup>(held).unwrap().held);
+            assert_eq!(
+                app.world().get::<Pickup>(held).unwrap().velocity,
+                Vec3::ZERO
+            );
+        }
+    }
+
+    #[test]
+    fn actual_g_throw_breaks_a_real_pane_before_the_same_tick_solver_and_retry_restores_it() {
+        let plan = HousePlan::default();
+        let glass = crate::glass::GlassState::from_plan(&plan);
+        let pane = *glass
+            .panes()
+            .iter()
+            .find(|pane| {
+                let center = (pane.bounds.min + pane.bounds.max) * 0.5;
+                (center.x + 9.).abs() < 0.01 && center.y < 3.
+            })
+            .unwrap();
+        let center = (pane.bounds.min + pane.bounds.max) * 0.5;
+        let mut app = App::new();
+        app.insert_resource(plan)
+            .insert_resource(glass)
+            .init_resource::<CollisionWorld>()
+            .init_resource::<Session>()
+            .init_resource::<Inventory>()
+            .init_resource::<PuzzleProgress>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Time<Fixed>>()
+            .add_message::<SoundCue>()
+            .add_systems(
+                Update,
+                (rebuild_collisions, interact, move_pickups, restart).chain(),
+            );
+        app.world_mut()
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(0.1));
+        app.world_mut()
+            .spawn(Player::new(center + Vec3::Z * 2.1 - Vec3::Y * 1.65));
+        let mut neighbor = Neighbor::default();
+        neighbor.body.pos = Vec3::new(-10.5, FLOOR_Y, 11.);
+        let neighbor = app.world_mut().spawn(neighbor).id();
+        let ball = loose_item(&mut app, ItemKind::Ball, center + Vec3::Z * 0.8, true);
+        press(&mut app, KeyCode::KeyG);
+        assert!(
+            app.world()
+                .resource::<crate::glass::GlassState>()
+                .is_broken(pane.id)
+        );
+        assert!(
+            !app.world()
+                .resource::<CollisionWorld>()
+                .solids
+                .contains(&pane.bounds)
+        );
+        assert!(
+            app.world().get::<Transform>(ball).unwrap().translation.z < pane.bounds.min.z - 0.3,
+            "solver bounced on the collider that was just shattered"
+        );
+        assert_eq!(
+            app.world().get::<Neighbor>(neighbor).unwrap().state,
+            AlertState::Investigate
+        );
+        let cues: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<SoundCue>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            cues.iter()
+                .filter(|cue| matches!(cue, SoundCue::Glass(_)))
+                .count(),
+            1
+        );
+        app.world_mut().resource_mut::<Session>().outcome = Outcome::Caught;
+        press(&mut app, KeyCode::KeyR);
+        assert!(
+            !app.world()
+                .resource::<crate::glass::GlassState>()
+                .is_broken(pane.id)
+        );
+        assert!(
+            app.world()
+                .resource::<CollisionWorld>()
+                .solids
+                .contains(&pane.bounds)
+        );
+    }
+
+    #[test]
+    fn exposed_gust_is_finite_bounded_and_blocked_by_an_authored_roof() {
+        let roof = Aabb::from_center(Vec3::Y * 3., Vec3::new(8., 0.2, 8.));
+        assert_eq!(exposed_gust(Vec3::X * 5., Vec3::Y, &[roof]), Vec3::ZERO);
+        let outdoors = exposed_gust(Vec3::X * 1000., Vec3::new(10., 1., 0.), &[roof]);
+        assert_eq!(outdoors, Vec3::X * 12.);
+        assert_eq!(
+            exposed_gust(Vec3::splat(f32::NAN), Vec3::ZERO, &[]),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            exposed_gust(Vec3::ONE, Vec3::splat(f32::INFINITY), &[]),
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn real_movement_and_careful_placement_emit_the_new_cues_once_at_action_edges() {
+        let mut app = App::new();
+        app.init_resource::<Time<Fixed>>()
+            .init_resource::<LaunchOptions>()
+            .init_resource::<Session>()
+            .init_resource::<Inventory>()
+            .init_resource::<PlayerInput>()
+            .insert_resource(CollisionWorld {
+                solids: vec![flat_floor()],
+                static_count: 1,
+                ..default()
+            })
+            .add_message::<SoundCue>()
+            .add_systems(Update, move_player);
+        app.world_mut()
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+        let mut player = Player::new(Vec3::ZERO);
+        player.on_ground = true;
+        app.world_mut().spawn(player);
+        app.world_mut().resource_mut::<PlayerInput>().jump = true;
+        let (mut jumps, mut landings) = (0, 0);
+        for _ in 0..180 {
+            app.update();
+            for cue in app.world_mut().resource_mut::<Messages<SoundCue>>().drain() {
+                match cue {
+                    SoundCue::Jump(_) => jumps += 1,
+                    SoundCue::Land(_, _) => landings += 1,
+                    SoundCue::Impact(_) => panic!("landing emitted the legacy impact as well"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((jumps, landings), (1, 1));
+        let (mut app, player) = loose_app(&[flat_floor()]);
+        loose_item(&mut app, ItemKind::Box, Vec3::new(0., 1.3, -0.9), true);
+        aim(
+            &mut app.world_mut().get_mut::<Player>(player).unwrap(),
+            Vec3::new(0., 0., -1.5),
+        );
+        press(&mut app, KeyCode::KeyV);
+        press(&mut app, KeyCode::KeyV);
+        let cues: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<SoundCue>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            cues.iter()
+                .filter(|cue| matches!(cue, SoundCue::Place(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn loose_impact_alerts_the_neighbor_and_pause_freezes_the_same_physics() {
+        let wall = Aabb::from_center(Vec3::new(1., 1., 0.), Vec3::new(0.04, 4., 4.));
+        let mut app = App::new();
+        app.init_resource::<Time<Fixed>>()
+            .init_resource::<Session>()
+            .insert_resource(CollisionWorld {
+                solids: vec![wall],
+                static_count: 1,
+                ..default()
+            })
+            .add_message::<SoundCue>()
+            .add_systems(Update, move_pickups);
+        app.world_mut()
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(0.1));
+        app.world_mut().spawn(Player::new(Vec3::new(0., 0., 5.)));
+        let mut neighbor = Neighbor::default();
+        neighbor.body.pos = Vec3::new(-3., 0., 0.);
+        let neighbor = app.world_mut().spawn(neighbor).id();
+        let item = loose_item(&mut app, ItemKind::Box, Vec3::Y, false);
+        app.world_mut().get_mut::<Pickup>(item).unwrap().velocity = Vec3::X * 12.;
+        app.update();
+        let neighbor = app.world().get::<Neighbor>(neighbor).unwrap();
+        assert_eq!(neighbor.state, AlertState::Investigate);
+        assert!(
+            neighbor
+                .target
+                .distance(app.world().get::<Transform>(item).unwrap().translation)
+                < 0.001
+        );
+        let before = *app.world().get::<Transform>(item).unwrap();
+        let velocity = app.world().get::<Pickup>(item).unwrap().velocity;
+        for in_scene in [false, true] {
+            {
+                let mut session = app.world_mut().resource_mut::<Session>();
+                session.paused = !in_scene;
+                session.in_scene = in_scene;
+            }
+            app.update();
+            assert_eq!(*app.world().get::<Transform>(item).unwrap(), before);
+            assert_eq!(app.world().get::<Pickup>(item).unwrap().velocity, velocity);
+        }
+    }
+
+    #[test]
+    fn a_new_game_clears_capture_memory_and_clock_while_retry_preserves_them() {
+        let memory = Vec3::new(-5., FLOOR_Y, 2.);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<HousePlan>()
+            .init_resource::<CollisionWorld>()
+            .init_resource::<Inventory>()
+            .init_resource::<PuzzleProgress>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<RetryRequested>()
+            .insert_resource(NewGameRequested(true))
+            .insert_resource(LaunchOptions::default())
+            .insert_resource(crate::atmosphere::WorldClock {
+                hour: 23.,
+                day: 4,
+                ..default()
+            })
+            .insert_resource(Session {
+                outcome: Outcome::Caught,
+                last_capture: Some(memory),
+                ..default()
+            })
+            .add_systems(Update, restart);
+        app.world_mut().spawn(Player::new(memory));
+        app.world_mut().spawn(Neighbor::default());
+        app.update();
+        assert_eq!(app.world().resource::<Session>().last_capture, None);
+        assert!(!app.world().resource::<Session>().paused);
+        assert_eq!(
+            app.world().resource::<crate::atmosphere::WorldClock>().day,
+            1
+        );
+        assert_eq!(
+            app.world().resource::<crate::atmosphere::WorldClock>().hour,
+            16.5
+        );
+        {
+            let mut session = app.world_mut().resource_mut::<Session>();
+            session.outcome = Outcome::Caught;
+            session.last_capture = Some(memory);
+        }
+        app.world_mut().resource_mut::<RetryRequested>().0 = true;
+        app.world_mut()
+            .resource_mut::<crate::atmosphere::WorldClock>()
+            .hour = 22.;
+        app.update();
+        assert_eq!(app.world().resource::<Session>().last_capture, Some(memory));
+        assert_eq!(
+            app.world().resource::<crate::atmosphere::WorldClock>().hour,
+            22.
+        );
+        assert!(!app.world().resource::<RetryRequested>().0);
+    }
+
     #[test]
     fn retry_rebuilds_a_consistent_collision_snapshot_before_another_render_frame() {
         let mut app = App::new();
@@ -1753,7 +3520,7 @@ mod tests {
         }
         interact_at(
             &mut app,
-            Vec3::new(1.8, 21.72, -6.2),
+            tower_landing(true),
             WINDMILL_SWITCH + Vec3::Z * 0.5,
         );
         assert!(app.world().resource::<PuzzleProgress>().windmill_stopped);
@@ -1763,11 +3530,7 @@ mod tests {
             GENERATOR + Vec3::Z * 0.85,
         );
         assert!(app.world().resource::<PuzzleProgress>().power_off);
-        interact_at(
-            &mut app,
-            Vec3::new(-8.8, FLOOR_Y, -6.8),
-            FREEZER + Vec3::Z * 0.9,
-        );
+        interact_at(&mut app, Vec3::new(-8.8, FLOOR_Y, -6.8), FREEZER + Vec3::Z);
         assert!(app.world().resource::<Inventory>().keycard);
         for _ in 0..2 {
             interact_at(
@@ -1806,5 +3569,68 @@ mod tests {
         let wall = Aabb::from_center(p.eye() - Vec3::Z, Vec3::new(3., 3., 0.2));
         assert!(!can_interact(&p, target, &[wall]));
         assert!(!can_interact(&p, p.eye() + Vec3::Z, &[]));
+    }
+
+    #[test]
+    fn authored_mechanism_fronts_have_clear_standing_approaches_and_real_ecs_actions() {
+        let mut app = puzzle_app();
+        {
+            let mut progress = app.world_mut().resource_mut::<PuzzleProgress>();
+            progress.archive_open = true;
+            progress.greenhouse_open = true;
+            progress.tower_open = true;
+        }
+        app.update();
+        for (id, feet, target) in [
+            (0, tower_landing(true), WINDMILL_SWITCH + Vec3::Z * 0.5),
+            (
+                1,
+                Vec3::new(-8., FLOOR_Y + STOREY * 4., -5.8),
+                GENERATOR + Vec3::Z * 0.85,
+            ),
+            // The old centered approach floats over the basement stair hole
+            // (x -9.2..-6.8). Reach the front from the intact western kitchen lane.
+            (
+                2,
+                Vec3::new(-9.85, FLOOR_Y + 0.002, -6.65),
+                FREEZER + Vec3::Z,
+            ),
+            (
+                3,
+                Vec3::new(TRAIN_SWITCH.x, FLOOR_Y + STOREY * 3., 5.),
+                TRAIN_SWITCH + Vec3::Z * 0.7,
+            ),
+        ] {
+            let mut player = Player::new(feet);
+            aim(&mut player, target);
+            let collision = app.world().resource::<CollisionWorld>();
+            assert!(
+                !collision
+                    .solids
+                    .iter()
+                    .any(|solid| player.aabb().overlaps(solid)),
+                "mechanism {id} approach intersects authored geometry"
+            );
+            let support = Aabb::from_center(feet - Vec3::Y * 0.01, Vec3::new(0.5, 0.03, 0.5));
+            assert!(
+                collision.solids.iter().any(|solid| support.overlaps(solid)),
+                "mechanism {id} approach has no floor"
+            );
+            assert!(
+                can_interact(&player, target, &collision.solids),
+                "mechanism {id} is occluded by real HousePlan colliders"
+            );
+            interact_at(&mut app, feet, target);
+            let progress = app.world().resource::<PuzzleProgress>();
+            assert!(
+                match id {
+                    0 => progress.windmill_stopped,
+                    1 => progress.power_off,
+                    2 => app.world().resource::<Inventory>().keycard,
+                    _ => progress.train_running,
+                },
+                "mechanism {id} did not respond to E"
+            );
+        }
     }
 }

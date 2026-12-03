@@ -9,8 +9,10 @@ description = "An unofficial Hello Neighbor inspired stealth sandbox built with 
 bevy = { version = "0.20.1", default-features = false, features = [
     "default_app", "3d_bevy_render", "ui_bevy_render", "bevy_winit",
     "multi_threaded", "default_font", "keyboard", "mouse", "x11", "wayland",
-    "bevy_audio", "wav", "png"
+    "bevy_audio", "wav", "png", "bevy_ui_widgets", "ui_picking"
 ] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [profile.dev]
 opt-level = 1

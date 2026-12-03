@@ -7,6 +7,12 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 
 pub const DEFAULT_DAY_LENGTH: f32 = 120.;
 
+/// Weather transitions finish before the shared sun/ambient/fog sample is read.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtmosphereSet {
+    Lighting,
+}
+
 pub struct AtmospherePlugin;
 impl Plugin for AtmospherePlugin {
     fn build(&self, app: &mut App) {
@@ -16,6 +22,9 @@ impl Plugin for AtmospherePlugin {
                 Update,
                 (advance_clock, light_the_world)
                     .chain()
+                    .after(crate::game::GameSet::Interact)
+                    .after(crate::weather::WeatherSet::Transition)
+                    .in_set(AtmosphereSet::Lighting)
                     .before(crate::game::GameSet::Presentation),
             );
     }
@@ -109,7 +118,7 @@ pub(crate) fn initialize_clock(options: Res<LaunchOptions>, mut clock: ResMut<Wo
     clock.day_length = options.day_length;
 }
 fn advance_clock(time: Res<Time>, session: Res<Session>, mut clock: ResMut<WorldClock>) {
-    if !session.paused && session.outcome == Outcome::Exploring {
+    if !session.paused && !session.in_scene && session.outcome == Outcome::Exploring {
         clock.advance(time.delta_secs());
     }
 }
@@ -117,6 +126,9 @@ type KeyLightFilter = (With<SkyLight>, Without<CelestialBody>);
 #[derive(SystemParam)]
 struct LightingState<'w> {
     clock: Res<'w, WorldClock>,
+    weather: Option<Res<'w, crate::weather::WeatherState>>,
+    options: Option<Res<'w, LaunchOptions>>,
+    session: Res<'w, Session>,
     clear: ResMut<'w, ClearColor>,
     ambient: ResMut<'w, GlobalAmbientLight>,
 }
@@ -130,13 +142,31 @@ fn light_the_world(
 ) {
     let LightingState {
         clock,
+        weather,
+        options,
+        session,
         mut clear,
         mut ambient,
     } = state;
     let underground = players
         .single()
         .map_or(0., |player| (-player.pos.y / 2.8).clamp(0., 1.));
-    let sample = sample_sky(clock.hour);
+    let mut sample = sample_sky(clock.hour);
+    let mut cloud_cover = 0.;
+    let mut rain = 0.;
+    let mut tornado = 0.;
+    if let Some(weather) = weather.as_deref() {
+        cloud_cover = weather.cloud_cover.clamp(0., 1.);
+        rain = weather.rain.clamp(0., 1.);
+        tornado = weather.tornado.clamp(0., 1.);
+        let flash_allowed = !session.paused
+            && !session.in_scene
+            && session.outcome == Outcome::Exploring
+            && !options
+                .as_deref()
+                .is_some_and(|options| options.reduced_motion);
+        sample = weathered_sky(sample, weather, flash_allowed);
+    }
     clear.0 = sample.sky;
     ambient.color = sample.ambient;
     ambient.brightness = sample.brightness + (100. - sample.brightness) * underground;
@@ -154,7 +184,11 @@ fn light_the_world(
     }
     let night = !(5.5..18.5).contains(&clock.hour);
     for (body, mut visible, mut transform) in &mut bodies {
-        *visible = if night {
+        let cloud_limit = match body {
+            CelestialBody::Moon => 0.86,
+            CelestialBody::Star => 0.62,
+        };
+        *visible = if night && cloud_cover < cloud_limit {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -170,10 +204,47 @@ fn light_the_world(
             .fog
             .mix(&Color::srgb(0.025, 0.035, 0.039), underground);
         fog.falloff = FogFalloff::Linear {
-            start: 45. + (13. - 45.) * underground,
-            end: 210. + (29. - 210.) * underground,
+            start: (45. - cloud_cover * 12. - rain * 14. - tornado * 6.) * (1. - underground)
+                + 13. * underground,
+            end: (210. - cloud_cover * 25. - rain * 65. - tornado * 15.) * (1. - underground)
+                + 29. * underground,
         };
     }
+}
+
+fn weathered_sky(
+    mut sample: SkySample,
+    weather: &crate::weather::WeatherState,
+    flash_allowed: bool,
+) -> SkySample {
+    let cover = weather.cloud_cover.clamp(0., 1.);
+    let rain = weather.rain.clamp(0., 1.);
+    let transmission = weather.sky_transmission();
+    // Tint and attenuation are applied to the existing day/night sample, so a
+    // storm cannot turn night into day or remove the basement's separate blend.
+    sample.sky = sample
+        .sky
+        .mix(&Color::srgb(0.075, 0.095, 0.105), cover * 0.66);
+    sample.fog = sample
+        .fog
+        .mix(&Color::srgb(0.13, 0.155, 0.165), cover * 0.52);
+    sample.ambient = sample
+        .ambient
+        .mix(&Color::srgb(0.42, 0.49, 0.55), cover * 0.55);
+    sample.light = sample
+        .light
+        .mix(&Color::srgb(0.56, 0.63, 0.69), cover * 0.7);
+    sample.lux *= transmission;
+    sample.brightness *= 1. - cover * 0.34 - rain * 0.1;
+    // One restrained light pulse, no exposure changes or repeated subflashes.
+    let flash = if flash_allowed {
+        weather.lightning.clamp(0., 1.)
+    } else {
+        0.
+    };
+    sample.lux += flash * 1800.;
+    sample.brightness += flash * 12.;
+    sample
 }
 #[cfg(test)]
 mod tests {
@@ -214,5 +285,63 @@ mod tests {
         clock.advance(120.);
         assert_eq!(clock.day, 2);
         assert!((clock.hour - start).abs() < 0.001);
+    }
+    #[test]
+    fn storms_attenuate_daynight_and_reduced_motion_disables_the_light_pulse() {
+        let mut weather = crate::weather::WeatherState::default();
+        weather.cloud_cover = 1.;
+        weather.rain = 1.;
+        weather.tornado = 1.;
+        let noon = weathered_sky(sample_sky(12.), &weather, true);
+        let night = weathered_sky(sample_sky(0.), &weather, true);
+        assert!(noon.lux < sample_sky(12.).lux * 0.4);
+        assert!(noon.lux > night.lux * 5.);
+        assert!(night.brightness > 0.);
+        weather.lightning = 1.;
+        let still = weathered_sky(sample_sky(12.), &weather, false);
+        let flash = weathered_sky(sample_sky(12.), &weather, true);
+        assert_eq!(noon.lux, still.lux);
+        assert_eq!(noon.brightness, still.brightness);
+        assert!((flash.lux - still.lux - 1800.).abs() < 0.001);
+        assert!(flash.brightness - still.brightness <= 12.001);
+    }
+
+    #[test]
+    fn heavy_weather_preserves_basement_ambient_exposure_and_fog_limits() {
+        let mut app = App::new();
+        let mut weather = crate::weather::WeatherState::default();
+        weather.cloud_cover = 1.;
+        weather.rain = 1.;
+        weather.tornado = 1.;
+        weather.lightning = 1.;
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<WorldClock>()
+            .init_resource::<Session>()
+            .init_resource::<LaunchOptions>()
+            .init_resource::<ClearColor>()
+            .init_resource::<GlobalAmbientLight>()
+            .insert_resource(weather)
+            .add_systems(Update, light_the_world);
+        app.world_mut()
+            .spawn(crate::player::Player::new(Vec3::new(0., -4., 0.)));
+        let camera = app
+            .world_mut()
+            .spawn((
+                crate::game::GameCamera,
+                bevy::camera::Exposure::default(),
+                DistanceFog::default(),
+            ))
+            .id();
+        app.update();
+        assert!((app.world().resource::<GlobalAmbientLight>().brightness - 100.).abs() < 0.001);
+        let exposure = app.world().get::<bevy::camera::Exposure>(camera).unwrap();
+        assert!((exposure.ev100 - 8.).abs() < 0.001);
+        let fog = app.world().get::<DistanceFog>(camera).unwrap();
+        let color = fog.color.to_srgba();
+        assert!((color.red - 0.025).abs() < 0.0001);
+        assert!((color.green - 0.035).abs() < 0.0001);
+        assert!((color.blue - 0.039).abs() < 0.0001);
+        assert!(matches!(fog.falloff, FogFalloff::Linear { start, end }
+            if (start - 13.).abs() < 0.001 && (end - 29.).abs() < 0.001));
     }
 }

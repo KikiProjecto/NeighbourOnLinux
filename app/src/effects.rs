@@ -9,13 +9,208 @@ use bevy::prelude::*;
 pub struct EffectsPlugin;
 impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            (spawn_impacts, animate)
-                .chain()
-                .after(GameSet::Presentation),
-        );
+        app.init_resource::<SuspenseState>()
+            .add_systems(Startup, setup_suspense_overlay.after(GameSet::Setup))
+            .add_systems(
+                Update,
+                (spawn_impacts, update_suspense_overlay, animate)
+                    .chain()
+                    .after(GameSet::Presentation),
+            );
     }
+}
+
+/// One low-cost, non-flashing presentation beat shared by alert, capture, and
+/// escape moments. The effect is a single UI entity rather than a camera or
+/// particle effect, so it remains bounded even when several cues arrive in one
+/// frame.
+#[derive(Component)]
+struct SuspenseOverlay;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuspenseBeat {
+    Alert,
+    Capture,
+    Escape,
+}
+
+#[derive(Resource, Debug)]
+struct SuspenseState {
+    attempt: u32,
+    beat: Option<SuspenseBeat>,
+    elapsed: f32,
+    duration: f32,
+    strength: f32,
+}
+
+impl Default for SuspenseState {
+    fn default() -> Self {
+        Self {
+            attempt: 0,
+            beat: None,
+            elapsed: 0.,
+            duration: 0.,
+            strength: 0.,
+        }
+    }
+}
+
+impl SuspenseState {
+    fn reset(&mut self, attempt: u32) {
+        self.attempt = attempt;
+        self.beat = None;
+        self.elapsed = 0.;
+        self.duration = 0.;
+        self.strength = 0.;
+    }
+
+    fn active(&self) -> bool {
+        self.beat.is_some() && self.elapsed < self.duration
+    }
+
+    fn trigger(&mut self, beat: SuspenseBeat) {
+        self.beat = Some(beat);
+        self.elapsed = 0.;
+        (self.duration, self.strength) = match beat {
+            // A broad, quiet swell avoids an intrusive repeated flash during a chase.
+            SuspenseBeat::Alert => (0.82, 0.16),
+            // Capture is the strongest beat, but still stays below full-screen white.
+            SuspenseBeat::Capture => (0.96, 0.28),
+            // Escape gets a warmer, slower release instead of a victory flash.
+            SuspenseBeat::Escape => (1.18, 0.19),
+        };
+    }
+}
+
+fn setup_suspense_overlay(
+    mut commands: Commands,
+    cameras: Query<Entity, With<crate::game::GameCamera>>,
+) {
+    let Ok(camera) = cameras.single() else {
+        return;
+    };
+    commands.spawn((
+        Name::new("Suspense presentation overlay"),
+        UiTargetCamera(camera),
+        SuspenseOverlay,
+        // Above terminal menus for an edge-only accent; the transparent center
+        // keeps result text and buttons readable.
+        GlobalZIndex(31),
+        Visibility::Hidden,
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            top: px(0),
+            bottom: px(0),
+            border: UiRect::all(px(18)),
+            ..default()
+        },
+        // The center stays readable; the border provides a restrained vignette.
+        BackgroundColor(Color::srgba(0.16, 0.015, 0.01, 0.)),
+        BorderColor::all(Color::srgba(0.55, 0.025, 0.015, 0.)),
+    ));
+}
+
+fn update_suspense_overlay(
+    mut cues: MessageReader<SoundCue>,
+    time: Res<Time>,
+    session: Res<Session>,
+    mut state: ResMut<SuspenseState>,
+    mut overlay: Query<
+        (
+            &mut Visibility,
+            &mut Node,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        With<SuspenseOverlay>,
+    >,
+) {
+    let Ok((mut visibility, mut node, mut background, mut border)) = overlay.single_mut() else {
+        // This is valid for headless tests and capture modes that do not create a camera.
+        for _ in cues.read() {}
+        return;
+    };
+
+    if state.attempt != session.attempts {
+        state.reset(session.attempts);
+    }
+
+    // Always consume cues, but never create or continue a visual beat while a
+    // menu/pause state is active. This also prevents a stale cue after unpausing.
+    if session.paused {
+        for _ in cues.read() {}
+        state.reset(session.attempts);
+        hide_overlay(&mut visibility, &mut background, &mut border);
+        return;
+    }
+
+    // Keep one deterministic beat alive per frame. Later cues may replace it,
+    // but no additional entities are spawned and no event queue is replayed.
+    for cue in cues.read() {
+        let Some(beat) = valid_beat(*cue, session.outcome) else {
+            continue;
+        };
+        state.trigger(beat);
+    }
+
+    if !state.active() {
+        state.reset(session.attempts);
+        hide_overlay(&mut visibility, &mut background, &mut border);
+        return;
+    }
+
+    state.elapsed += time.delta_secs().clamp(0., 0.1);
+    if state.elapsed >= state.duration {
+        state.reset(session.attempts);
+        hide_overlay(&mut visibility, &mut background, &mut border);
+        return;
+    }
+
+    let progress = (state.elapsed / state.duration).clamp(0., 1.);
+    // One smooth hill per cue: no strobing, no random phase, and a short
+    // low-frequency presentation that remains comfortable at high frame rates.
+    let envelope = (std::f32::consts::PI * progress).sin().max(0.) * state.strength;
+    let edge = 18. + 10. * envelope;
+    node.border = UiRect::all(px(edge));
+    *visibility = Visibility::Inherited;
+
+    let (fill, rim) = match state.beat.expect("active suspense beat has a kind") {
+        SuspenseBeat::Alert => (
+            Color::srgba(0.16, 0.045, 0.012, envelope * 0.16),
+            Color::srgba(0.92, 0.32, 0.045, envelope),
+        ),
+        SuspenseBeat::Capture => (
+            Color::srgba(0.28, 0.012, 0.008, envelope * 0.2),
+            Color::srgba(0.98, 0.12, 0.035, envelope),
+        ),
+        SuspenseBeat::Escape => (
+            Color::srgba(0.18, 0.11, 0.025, envelope * 0.14),
+            Color::srgba(1.0, 0.67, 0.19, envelope),
+        ),
+    };
+    background.0 = fill;
+    *border = BorderColor::all(rim);
+}
+
+fn valid_beat(cue: SoundCue, outcome: Outcome) -> Option<SuspenseBeat> {
+    match (cue, outcome) {
+        (SoundCue::Alert, Outcome::Exploring) => Some(SuspenseBeat::Alert),
+        (SoundCue::Caught, Outcome::Caught) => Some(SuspenseBeat::Capture),
+        (SoundCue::Win, Outcome::Escaped) => Some(SuspenseBeat::Escape),
+        _ => None,
+    }
+}
+
+fn hide_overlay(
+    visibility: &mut Visibility,
+    background: &mut BackgroundColor,
+    border: &mut BorderColor,
+) {
+    *visibility = Visibility::Hidden;
+    background.0 = Color::srgba(0.16, 0.015, 0.01, 0.);
+    *border = BorderColor::all(Color::srgba(0.55, 0.025, 0.015, 0.));
 }
 #[derive(Component)]
 pub(crate) struct LeafSway {
@@ -108,6 +303,135 @@ fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn suspense_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(0.1),
+            ))
+            .init_resource::<Session>()
+            .init_resource::<SuspenseState>()
+            .add_message::<SoundCue>()
+            .add_systems(Update, update_suspense_overlay);
+        app.world_mut().spawn((
+            SuspenseOverlay,
+            Visibility::Hidden,
+            Node::default(),
+            BackgroundColor(Color::srgba(0., 0., 0., 0.)),
+            BorderColor::all(Color::srgba(0., 0., 0., 0.)),
+        ));
+        app
+    }
+
+    fn overlay_visibility(app: &mut App) -> Visibility {
+        let mut overlay = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<SuspenseOverlay>>();
+        *overlay.single(app.world()).expect("one suspense overlay")
+    }
+
+    fn overlay_count(app: &mut App) -> usize {
+        let mut overlay = app
+            .world_mut()
+            .query_filtered::<Entity, With<SuspenseOverlay>>();
+        overlay.iter(app.world()).count()
+    }
+
+    #[test]
+    fn matching_cue_starts_the_capture_beat() {
+        let mut app = suspense_app();
+        app.world_mut().resource_mut::<Session>().outcome = Outcome::Caught;
+        // An alert is not a capture cue; the matching existing event is.
+        app.world_mut().write_message(SoundCue::Alert);
+        app.world_mut().write_message(SoundCue::Caught);
+        app.update();
+
+        assert_eq!(overlay_visibility(&mut app), Visibility::Inherited);
+        let state = app.world().resource::<SuspenseState>();
+        assert_eq!(state.beat, Some(SuspenseBeat::Capture));
+        assert!(state.active());
+        assert_eq!(overlay_count(&mut app), 1);
+    }
+
+    #[test]
+    fn alert_and_escape_cues_select_their_matching_beats() {
+        let mut app = suspense_app();
+        app.world_mut().write_message(SoundCue::Alert);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SuspenseState>().beat,
+            Some(SuspenseBeat::Alert)
+        );
+
+        app.world_mut().resource_mut::<Session>().outcome = Outcome::Escaped;
+        app.world_mut().write_message(SoundCue::Win);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SuspenseState>().beat,
+            Some(SuspenseBeat::Escape)
+        );
+        assert_eq!(overlay_visibility(&mut app), Visibility::Inherited);
+    }
+
+    #[test]
+    fn repeated_alerts_reuse_the_overlay_and_the_beat_cleans_up() {
+        let mut app = suspense_app();
+        let before = overlay_count(&mut app);
+        for _ in 0..256 {
+            app.world_mut().write_message(SoundCue::Alert);
+        }
+        app.update();
+        assert_eq!(overlay_count(&mut app), before);
+        assert_eq!(overlay_visibility(&mut app), Visibility::Inherited);
+
+        for _ in 0..12 {
+            app.update();
+        }
+        assert_eq!(overlay_visibility(&mut app), Visibility::Hidden);
+        assert!(!app.world().resource::<SuspenseState>().active());
+        assert_eq!(overlay_count(&mut app), 1);
+    }
+
+    #[test]
+    fn pausing_clears_the_beat_and_discards_cues_until_resumed() {
+        let mut app = suspense_app();
+        app.world_mut().write_message(SoundCue::Alert);
+        app.update();
+        assert_eq!(overlay_visibility(&mut app), Visibility::Inherited);
+
+        app.world_mut().resource_mut::<Session>().paused = true;
+        app.world_mut().write_message(SoundCue::Alert);
+        app.update();
+        assert_eq!(overlay_visibility(&mut app), Visibility::Hidden);
+        assert!(!app.world().resource::<SuspenseState>().active());
+
+        app.world_mut().resource_mut::<Session>().paused = false;
+        app.update();
+        assert_eq!(overlay_visibility(&mut app), Visibility::Hidden);
+        assert!(!app.world().resource::<SuspenseState>().active());
+    }
+
+    #[test]
+    fn retry_attempt_change_removes_a_terminal_beat() {
+        let mut app = suspense_app();
+        app.world_mut().resource_mut::<Session>().outcome = Outcome::Caught;
+        app.world_mut().write_message(SoundCue::Caught);
+        app.update();
+        assert_eq!(overlay_visibility(&mut app), Visibility::Inherited);
+
+        {
+            let mut session = app.world_mut().resource_mut::<Session>();
+            session.attempts += 1;
+            session.outcome = Outcome::Exploring;
+        }
+        app.update();
+        assert_eq!(overlay_visibility(&mut app), Visibility::Hidden);
+        let state = app.world().resource::<SuspenseState>();
+        assert_eq!(state.attempt, 2);
+        assert!(!state.active());
+    }
+
     #[test]
     fn impact_bursts_are_capped_pause_and_expire() {
         let mut app = App::new();

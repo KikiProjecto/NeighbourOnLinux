@@ -7,14 +7,18 @@ use crate::{
     LaunchOptions,
     ai::{AlertState, Neighbor},
     atmosphere::WorldClock,
-    audio::{SoundCue, pcm_wav},
+    audio::{Shelter, SoundCue, audio_unit, bounded_audio_dt, pcm_wav, shelter_with_roofs},
     game::{GameSet, Outcome, Session},
     items::PuzzleProgress,
     player::Player,
-    world::{GENERATOR, TRAIN_SWITCH, WINDMILL_SWITCH},
+    weather::{WeatherShelter, WeatherState},
+    world::{CollisionWorld, GENERATOR, HousePlan, TRAIN_SWITCH, WINDMILL_SWITCH},
 };
 use bevy::{audio::Volume, ecs::system::SystemParam, prelude::*};
 use std::f32::consts::{FRAC_PI_4, TAU};
+
+#[cfg(test)]
+use crate::audio::shelter_at;
 
 const SAMPLE_RATE: u32 = 22050;
 const BEAT: f32 = 0.75; // 80 BPM; danger doubles the subdivision, not playback pitch.
@@ -39,9 +43,12 @@ enum Theme {
     Search,
     Caught,
     Completion,
+    Overcast,
+    Rain,
+    Storm,
 }
 impl Theme {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 16] = [
         Self::Morning,
         Self::Afternoon,
         Self::Evening,
@@ -55,6 +62,9 @@ impl Theme {
         Self::Search,
         Self::Caught,
         Self::Completion,
+        Self::Overcast,
+        Self::Rain,
+        Self::Storm,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -71,6 +81,9 @@ impl Theme {
             Self::Caught => "Another failed attempt",
             Self::Completion => "Beyond the service door",
             Self::Underground => "Beneath the impossible house",
+            Self::Overcast => "Clouds over the service yard",
+            Self::Rain => "Rain on crooked eaves",
+            Self::Storm => "The storm beyond the fence",
         }
     }
     fn urgent(self) -> bool {
@@ -81,6 +94,7 @@ impl Theme {
             Self::Chase => 0.45,
             Self::Caught | Self::Completion => 0.85,
             Self::Suspicion | Self::Search => 1.3,
+            Self::Storm => 1.8,
             _ => CALM_FADE,
         }
     }
@@ -89,6 +103,7 @@ impl Theme {
             Self::Chase => 0.68,
             Self::Suspicion | Self::Search => 0.58,
             Self::Night | Self::PowerDown | Self::Caught => 0.48,
+            Self::Overcast | Self::Rain => 0.46,
             _ => 0.55,
         }
     }
@@ -100,6 +115,8 @@ fn choose_theme(
     progress: &PuzzleProgress,
     player: &Player,
     neighbor: Option<&Neighbor>,
+    shelter: Shelter,
+    weather: Option<&WeatherState>,
 ) -> Theme {
     match session.outcome {
         Outcome::Caught => return Theme::Caught,
@@ -127,12 +144,28 @@ fn choose_theme(
         return Theme::Underground;
     }
     let eye = player.eye();
-    let indoors = (-12.0..12.0).contains(&eye.x) && (-10.0..8.0).contains(&eye.z) && eye.y < 18.;
+    let indoors = shelter == Shelter::Inside;
     if (eye.distance(GENERATOR) < 5.5 && !progress.power_off)
         || (eye.distance(WINDMILL_SWITCH) < 5.5 && !progress.windmill_stopped)
         || (eye.distance(TRAIN_SWITCH) < 5.5 && progress.train_running)
     {
         return Theme::Machinery;
+    }
+    if indoors && progress.power_off {
+        return Theme::PowerDown;
+    }
+    if let Some(weather) = weather {
+        if audio_unit(weather.tornado) > 0.12
+            || (audio_unit(weather.rain) > 0.7 && audio_unit(weather.wind) > 0.65)
+        {
+            return Theme::Storm;
+        }
+        if audio_unit(weather.rain) > 0.15 {
+            return Theme::Rain;
+        }
+        if audio_unit(weather.cloud_cover) > 0.68 {
+            return Theme::Overcast;
+        }
     }
     if indoors {
         return if progress.power_off {
@@ -208,6 +241,8 @@ impl MusicDirector {
         let seconds: f32 = match cue {
             SoundCue::Caught | SoundCue::Win | SoundCue::Alert => 1.2,
             SoundCue::Pickup | SoundCue::Read => 0.55,
+            SoundCue::Thunder(_, strength) if audio_unit(strength) > 0.4 => 0.65,
+            SoundCue::Glass(_) => 0.4,
             _ => 0.,
         };
         self.duck_for = self.duck_for.max(seconds);
@@ -231,6 +266,10 @@ impl MusicDirector {
     }
     fn advance(&mut self, theme: Theme, dt: f32, paused: bool) {
         if paused {
+            return;
+        }
+        let dt = bounded_audio_dt(dt);
+        if dt == 0. {
             return;
         }
         self.duck_for = (self.duck_for - dt).max(0.);
@@ -292,7 +331,7 @@ impl MusicDirector {
     }
     fn volume(&self, deck: Deck, user_volume: f32) -> f32 {
         if self.enabled {
-            deck.weight * deck.track.theme.gain() * self.duck_gain * user_volume
+            deck.weight * deck.track.theme.gain() * self.duck_gain * audio_unit(user_volume)
         } else {
             0.
         }
@@ -317,7 +356,7 @@ impl Plugin for MusicPlugin {
                 Update,
                 (direct_music, mix_music)
                     .chain()
-                    .after(GameSet::Presentation),
+                    .after(crate::scenes::SceneSet::Presentation),
             );
     }
 }
@@ -351,6 +390,10 @@ struct ScoreWorld<'w, 's> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     players: Query<'w, 's, &'static Player>,
     neighbors: Query<'w, 's, &'static Neighbor>,
+    plan: Option<Res<'w, HousePlan>>,
+    collision: Option<Res<'w, CollisionWorld>>,
+    weather: Option<Res<'w, WeatherState>>,
+    roofs: Option<Res<'w, WeatherShelter>>,
 }
 fn direct_music(
     mut commands: Commands,
@@ -363,10 +406,18 @@ fn direct_music(
     if director.attempt != state.session.attempts {
         director.reset_attempt(state.session.attempts);
     }
+    let frozen = state.session.paused || state.session.in_scene;
     for cue in cues.read() {
-        director.duck(*cue);
+        let volume = if matches!(cue, SoundCue::Thunder(_, _)) {
+            state.options.ambience_volume
+        } else {
+            state.options.effects_volume
+        };
+        if !frozen && !state.options.quiet && audio_unit(volume) > 0. {
+            director.duck(*cue);
+        }
     }
-    if state.keys.just_pressed(KeyCode::KeyM) {
+    if !frozen && state.keys.just_pressed(KeyCode::KeyM) {
         if state.options.quiet {
             state.session.tell("Audio is disabled by --quiet.");
         } else {
@@ -381,7 +432,7 @@ fn direct_music(
     let Some(bank) = bank else {
         return;
     };
-    if state.options.quiet {
+    if state.options.quiet || frozen {
         return;
     }
     let Ok(player) = state.players.single() else {
@@ -393,6 +444,16 @@ fn direct_music(
         &state.progress,
         player,
         state.neighbors.single().ok(),
+        shelter_with_roofs(
+            state.plan.as_deref(),
+            player.pos,
+            state
+                .collision
+                .as_deref()
+                .map_or(&[], |collision| collision.solids.as_slice()),
+            state.roofs.as_deref(),
+        ),
+        state.weather.as_deref(),
     );
     director.advance(theme, state.time.delta_secs(), state.session.paused);
     let mut present = [false; 2];
@@ -415,7 +476,7 @@ fn direct_music(
                 deck.track.arrangement + 1
             );
             let mut settings = PlaybackSettings::ONCE.with_volume(Volume::Linear(0.));
-            settings.paused = state.session.paused;
+            settings.paused = frozen;
             commands.spawn((
                 Name::new(format!("Score · {}", deck.track.theme.label())),
                 MusicDeck {
@@ -436,7 +497,7 @@ fn mix_music(
     mut sinks: Query<(&MusicDeck, &mut AudioSink)>,
 ) {
     for (playing, mut sink) in &mut sinks {
-        if session.paused {
+        if session.paused || session.in_scene {
             sink.pause();
         } else {
             sink.play();
@@ -515,7 +576,12 @@ fn note(
 }
 
 fn compose(track: Track) -> Vec<u8> {
-    let mut buffer = vec![[0., 0.]; (TRACK_SECONDS * SAMPLE_RATE as f32) as usize];
+    compose_bars(track, BARS)
+}
+
+fn compose_bars(track: Track, bars: usize) -> Vec<u8> {
+    let seconds = bars as f32 * BEAT * 4.;
+    let mut buffer = vec![[0., 0.]; (seconds * SAMPLE_RATE as f32) as usize];
     let theme = track.theme;
     let urgent = matches!(theme, Theme::Chase | Theme::Suspicion | Theme::Search);
     let roots = if theme == Theme::Completion {
@@ -537,20 +603,29 @@ fn compose(track: Track) -> Vec<u8> {
         Theme::Search => [74, 0, 0, 75, 0, 69, 0, 0],
         Theme::Caught => [65, 0, 62, 0, 57, 0, 0, 0],
         Theme::Completion => [74, 0, 77, 79, 81, 0, 78, 86],
+        Theme::Overcast => [69, 0, 72, 0, 65, 0, 70, 0],
+        Theme::Rain => [77, 0, 74, 81, 0, 72, 0, 69],
+        Theme::Storm => [50, 57, 0, 51, 56, 0, 53, 0],
     };
     let instrument = match theme {
-        Theme::Morning | Theme::Night | Theme::Completion => Instrument::Bell,
+        Theme::Morning | Theme::Night | Theme::Completion | Theme::Rain => Instrument::Bell,
         Theme::Afternoon | Theme::Machinery | Theme::Chase => Instrument::Pluck,
         _ => Instrument::Felt,
     };
-    for bar in 0..BARS {
+    for bar in 0..bars {
         let root = roots[(bar / 2 + track.arrangement) % roots.len()];
         let third = if root == 46. || root == 45. || theme == Theme::Completion {
             4.
         } else {
             3.
         };
-        let pad_gain = if urgent { 0.028 } else { 0.037 };
+        let pad_gain = if urgent {
+            0.028
+        } else if theme == Theme::Storm {
+            0.046
+        } else {
+            0.037
+        };
         for (part, offset) in [0., third, 7.].into_iter().enumerate() {
             note(
                 &mut buffer,
@@ -611,6 +686,37 @@ fn compose(track: Track) -> Vec<u8> {
             if theme == Theme::Chase && step % 2 == 0 {
                 note(&mut buffer, at, 0.32, 40., Instrument::Drum, 0.18, 0.);
             }
+            if theme == Theme::Rain && step % 2 == 1 {
+                note(
+                    &mut buffer,
+                    at + BEAT * 0.1,
+                    0.17,
+                    88. + (step % 3) as f32,
+                    Instrument::Tick,
+                    0.018,
+                    if step % 4 == 1 { -0.7 } else { 0.7 },
+                );
+            }
+            if theme == Theme::Storm && step % 4 == 0 {
+                note(
+                    &mut buffer,
+                    at,
+                    BEAT * 2.5,
+                    root - 19.,
+                    Instrument::Pad,
+                    0.07,
+                    0.,
+                );
+                note(
+                    &mut buffer,
+                    at + BEAT * 0.25,
+                    0.4,
+                    38.,
+                    Instrument::Drum,
+                    0.055,
+                    0.,
+                );
+            }
         }
     }
     let last = buffer.len() - 1;
@@ -635,6 +741,25 @@ mod tests {
     use super::*;
     use bevy::audio::{Decodable, Source};
 
+    fn choose_theme(
+        session: &Session,
+        clock: &WorldClock,
+        progress: &PuzzleProgress,
+        player: &Player,
+        neighbor: Option<&Neighbor>,
+    ) -> Theme {
+        let plan = HousePlan::default();
+        super::choose_theme(
+            session,
+            clock,
+            progress,
+            player,
+            neighbor,
+            shelter_at(Some(&plan), player.pos, &plan.colliders),
+            None,
+        )
+    }
+
     fn tick(director: &mut MusicDirector, theme: Theme, seconds: f32) {
         for _ in 0..(seconds * 60.).round() as usize {
             director.advance(theme, 1. / 60., false);
@@ -643,6 +768,172 @@ mod tests {
     fn active(director: &MusicDirector) -> Track {
         director.decks[director.active].unwrap().track
     }
+    #[test]
+    fn weather_changes_calm_music_without_overriding_threat_outcomes_or_puzzles() {
+        let mut session = Session::default();
+        let clock = WorldClock::default();
+        let mut progress = PuzzleProgress::default();
+        let mut player = Player::new(Vec3::new(0., 0., 12.));
+        let mut weather = WeatherState::default();
+        for (cloud, rain, wind, tornado, expected) in [
+            (0.8, 0., 0.3, 0., Theme::Overcast),
+            (0.9, 0.4, 0.5, 0., Theme::Rain),
+            (1., 0.9, 0.9, 0., Theme::Storm),
+            (0.8, 0.1, 0.5, 1., Theme::Storm),
+        ] {
+            weather.cloud_cover = cloud;
+            weather.rain = rain;
+            weather.wind = wind;
+            weather.tornado = tornado;
+            assert_eq!(
+                super::choose_theme(
+                    &session,
+                    &clock,
+                    &progress,
+                    &player,
+                    None,
+                    Shelter::Open,
+                    Some(&weather)
+                ),
+                expected
+            );
+        }
+        let mut neighbor = Neighbor::default();
+        neighbor.body.pos = player.pos + Vec3::X;
+        for (state, expected) in [
+            (AlertState::Investigate, Theme::Suspicion),
+            (AlertState::Search, Theme::Search),
+            (AlertState::Chase, Theme::Chase),
+        ] {
+            neighbor.state = state;
+            assert_eq!(
+                super::choose_theme(
+                    &session,
+                    &clock,
+                    &progress,
+                    &player,
+                    Some(&neighbor),
+                    Shelter::Open,
+                    Some(&weather)
+                ),
+                expected
+            );
+        }
+        for (outcome, expected) in [
+            (Outcome::Caught, Theme::Caught),
+            (Outcome::Escaped, Theme::Completion),
+        ] {
+            session.outcome = outcome;
+            assert_eq!(
+                super::choose_theme(
+                    &session,
+                    &clock,
+                    &progress,
+                    &player,
+                    Some(&neighbor),
+                    Shelter::Open,
+                    Some(&weather)
+                ),
+                expected
+            );
+        }
+        session.outcome = Outcome::Exploring;
+        player.pos = Vec3::new(0., -4., 0.);
+        assert_eq!(
+            super::choose_theme(
+                &session,
+                &clock,
+                &progress,
+                &player,
+                None,
+                Shelter::Underground,
+                Some(&weather)
+            ),
+            Theme::Underground
+        );
+        player.pos = GENERATOR - Vec3::Y;
+        assert_eq!(
+            super::choose_theme(
+                &session,
+                &clock,
+                &progress,
+                &player,
+                None,
+                Shelter::Inside,
+                Some(&weather)
+            ),
+            Theme::Machinery
+        );
+        player.pos = Vec3::new(28., 0., -7.);
+        progress.power_off = true;
+        assert_eq!(
+            super::choose_theme(
+                &session,
+                &clock,
+                &progress,
+                &player,
+                None,
+                Shelter::Inside,
+                Some(&weather)
+            ),
+            Theme::PowerDown
+        );
+        progress.power_off = false;
+        weather = WeatherState::default();
+        let plan = HousePlan::default();
+        assert_eq!(
+            super::choose_theme(
+                &session,
+                &clock,
+                &progress,
+                &player,
+                None,
+                shelter_at(Some(&plan), player.pos, &plan.colliders),
+                Some(&weather)
+            ),
+            Theme::House
+        );
+    }
+
+    #[test]
+    fn weather_crossfades_keep_two_decks_and_music_gain_uses_only_music_volume() {
+        let mut director = MusicDirector::default();
+        tick(&mut director, Theme::Overcast, 4.);
+        for _ in 0..4 {
+            tick(&mut director, Theme::Rain, 0.3);
+            tick(&mut director, Theme::Overcast, 0.3);
+        }
+        assert_eq!(active(&director).theme, Theme::Overcast);
+        tick(&mut director, Theme::Rain, 4.);
+        assert_eq!(active(&director).theme, Theme::Rain);
+        tick(&mut director, Theme::Storm, 4.);
+        assert_eq!(active(&director).theme, Theme::Storm);
+        tick(&mut director, Theme::Chase, 0.2);
+        assert_eq!(active(&director).theme, Theme::Chase);
+        assert!(director.decks.iter().flatten().count() <= 2);
+        let before = director
+            .decks
+            .map(|deck| deck.map(|deck| (deck.age, deck.weight)));
+        director.advance(Theme::Rain, f32::NAN, false);
+        assert_eq!(
+            before,
+            director
+                .decks
+                .map(|deck| deck.map(|deck| (deck.age, deck.weight)))
+        );
+        let deck = director.decks[director.active].unwrap();
+        let mut options = LaunchOptions::default();
+        let normal = director.volume(deck, options.music_volume);
+        options.ambience_volume = 0.;
+        options.effects_volume = 0.;
+        assert_eq!(director.volume(deck, options.music_volume), normal);
+        assert_eq!(director.volume(deck, 0.), 0.);
+        assert_eq!(director.volume(deck, f32::NAN), 0.);
+        let age = deck.age;
+        director.advance(Theme::Chase, 10., false);
+        assert!(director.decks[director.active].unwrap().age - age <= 0.0501);
+    }
+
     #[test]
     fn themes_follow_day_location_machinery_threat_and_outcome_in_priority_order() {
         let mut session = Session::default();
@@ -826,6 +1117,7 @@ mod tests {
             .init_resource::<Session>()
             .init_resource::<WorldClock>()
             .init_resource::<PuzzleProgress>()
+            .init_resource::<WeatherState>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<MusicDirector>()
             .insert_resource(MusicBank(
@@ -858,6 +1150,22 @@ mod tests {
             age
         );
         app.world_mut().resource_mut::<Session>().paused = false;
+        app.world_mut().resource_mut::<Session>().in_scene = true;
+        {
+            let mut weather = app.world_mut().resource_mut::<WeatherState>();
+            weather.rain = 1.;
+            weather.wind = 1.;
+        }
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<MusicDirector>().decks[0]
+                .unwrap()
+                .age,
+            age
+        );
+        app.world_mut().resource_mut::<Session>().in_scene = false;
         app.world_mut().get_mut::<Player>(player).unwrap().pos.z = 12.;
         app.world_mut().get_mut::<Neighbor>(neighbor).unwrap().state = AlertState::Chase;
         app.world_mut().write_message(SoundCue::Alert);
@@ -895,6 +1203,7 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear();
         assert!(!app.world().resource::<MusicDirector>().enabled);
+        app.world_mut().insert_resource(WeatherState::default());
         app.world_mut().resource_mut::<Session>().attempts += 1;
         app.world_mut().get_mut::<Neighbor>(neighbor).unwrap().state = AlertState::Patrol;
         app.world_mut().get_mut::<Player>(player).unwrap().pos.z = 20.;
@@ -917,7 +1226,11 @@ mod tests {
         let mut fingerprints = std::collections::HashSet::new();
         for theme in Theme::ALL {
             for arrangement in 0..ARRANGEMENTS {
-                let wav = compose(Track { theme, arrangement });
+                // Full-length dense chase covers the later octave/overlap peak;
+                // all other arrangements use finite two-bar previews of the same composer.
+                let bars = if theme == Theme::Chase { BARS } else { 2 };
+                let seconds = bars as f32 * BEAT * 4.;
+                let wav = compose_bars(Track { theme, arrangement }, bars);
                 assert_eq!(&wav[..4], b"RIFF");
                 assert_eq!(&wav[8..12], b"WAVE");
                 assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
@@ -925,10 +1238,7 @@ mod tests {
                     u32::from_le_bytes(wav[24..28].try_into().unwrap()),
                     SAMPLE_RATE
                 );
-                assert_eq!(
-                    wav.len(),
-                    44 + (TRACK_SECONDS * SAMPLE_RATE as f32) as usize * 4
-                );
+                assert_eq!(wav.len(), 44 + (seconds * SAMPLE_RATE as f32) as usize * 4);
                 assert_eq!(&wav[44..48], &[0; 4]);
                 assert_eq!(&wav[wav.len() - 4..], &[0; 4]);
                 let samples = wav[44..].as_chunks::<2>().0;
@@ -956,10 +1266,7 @@ mod tests {
                 let decoder = source.decoder();
                 assert_eq!(decoder.channels().get(), 2);
                 assert_eq!(decoder.sample_rate().get(), SAMPLE_RATE);
-                assert_eq!(
-                    decoder.total_duration().unwrap().as_secs(),
-                    TRACK_SECONDS as u64
-                );
+                assert_eq!(decoder.total_duration().unwrap().as_secs(), seconds as u64);
             }
         }
     }

@@ -1,11 +1,15 @@
-use crate::world::{FLOOR_Y, STOREY};
+use crate::world::{Aabb, FLOOR_Y, STOREY};
 use bevy::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     Crowbar,
     Umbrella,
+    Lighter,
     Box,
+    Bottle,
+    Ball,
+    WateringCan,
     BlueKey,
     GreenKey,
     RedKey,
@@ -15,10 +19,67 @@ impl ItemKind {
         match self {
             Self::Crowbar => "Crowbar",
             Self::Umbrella => "Umbrella",
+            Self::Lighter => "Lighter",
             Self::Box => "Box",
+            Self::Bottle => "Bottle",
+            Self::Ball => "Ball",
+            Self::WateringCan => "Watering can",
             Self::BlueKey => "Blue key",
             Self::GreenKey => "Green key",
             Self::RedKey => "Red key",
+        }
+    }
+
+    /// Loose props occupy the hands; keys and equipment go into the inventory.
+    pub fn is_carryable(self) -> bool {
+        matches!(
+            self,
+            Self::Box | Self::Bottle | Self::Ball | Self::WateringCan
+        )
+    }
+
+    /// Full, upright collision dimensions, including the watering can's spout.
+    pub fn size(self) -> Vec3 {
+        match self {
+            Self::Box => Vec3::splat(0.64),
+            Self::Bottle => Vec3::new(0.22, 0.62, 0.22),
+            Self::Ball => Vec3::splat(0.42),
+            Self::WateringCan => Vec3::new(0.68, 0.46, 0.34),
+            Self::Lighter => Vec3::new(0.11, 0.18, 0.055),
+            Self::Crowbar => Vec3::new(0.32, 0.15, 0.85),
+            Self::Umbrella => Vec3::new(0.3, 0.86, 0.3),
+            Self::BlueKey | Self::GreenKey | Self::RedKey => Vec3::new(0.26, 0.08, 0.68),
+        }
+    }
+
+    pub(crate) fn mass(self) -> f32 {
+        match self {
+            Self::Box => 2.4,
+            Self::Bottle => 0.45,
+            Self::Ball => 0.3,
+            Self::WateringCan => 1.6,
+            _ => 0.2,
+        }
+    }
+
+    pub(crate) fn bounce(self) -> f32 {
+        match self {
+            Self::Box => 0.08,
+            Self::Bottle => 0.23,
+            Self::Ball => 0.76,
+            Self::WateringCan => 0.12,
+            _ => 0.,
+        }
+    }
+
+    pub(crate) fn spin(self) -> Vec3 {
+        match self {
+            // Boxes remain upright so their visual and stackable collision agree.
+            Self::Box => Vec3::Y * 1.6,
+            Self::Bottle => Vec3::Y * 8.,
+            Self::Ball => Vec3::new(7., 3., 5.),
+            Self::WateringCan => Vec3::Y * 3.8,
+            _ => Vec3::ZERO,
         }
     }
 }
@@ -87,11 +148,22 @@ pub struct Pickup {
     pub velocity: Vec3,
     pub held: bool,
 }
+impl Pickup {
+    pub fn bounds_at(&self, position: Vec3) -> Aabb {
+        Aabb::from_center(position, self.kind.size())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn box_bounds_at(position: Vec3) -> Aabb {
+        Aabb::from_center(position, Vec3::splat(0.64))
+    }
+}
 #[derive(Resource, Default)]
 pub struct Inventory {
     pub crowbar: bool,
     pub keycard: bool,
     pub umbrella: bool,
+    pub lighter: bool,
     pub blue_key: bool,
     pub green_key: bool,
     pub red_key: bool,
@@ -168,6 +240,40 @@ impl PuzzleProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loose_kinds_have_distinct_bounds_and_equipment_does_not_occupy_the_hands() {
+        for kind in [
+            ItemKind::Box,
+            ItemKind::Bottle,
+            ItemKind::Ball,
+            ItemKind::WateringCan,
+        ] {
+            assert!(kind.is_carryable());
+            let item = Pickup {
+                kind,
+                home: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                held: false,
+            };
+            let bounds = item.bounds_at(Vec3::ONE);
+            assert!((bounds.max - bounds.min).abs_diff_eq(kind.size(), 0.00001));
+        }
+        for kind in [
+            ItemKind::Lighter,
+            ItemKind::Umbrella,
+            ItemKind::Crowbar,
+            ItemKind::BlueKey,
+        ] {
+            assert!(!kind.is_carryable());
+        }
+        assert_eq!(
+            Pickup::box_bounds_at(Vec3::ONE),
+            Aabb::from_center(Vec3::ONE, ItemKind::Box.size())
+        );
+        assert!(ItemKind::Ball.bounce() > ItemKind::Bottle.bounce());
+        assert!(ItemKind::WateringCan.mass() > ItemKind::Bottle.mass());
+        assert_ne!(ItemKind::Bottle.size(), ItemKind::Box.size());
+    }
     #[test]
     fn basement_requires_complete_puzzle_chain() {
         let mut p = PuzzleProgress::default();

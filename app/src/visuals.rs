@@ -1,4 +1,4 @@
-//! Shared filmic grading and a small painted sky; no volumetric/cloud simulation.
+//! Warm painted daylight over cool house colors; precomputed skies and shared grading.
 use crate::{
     atmosphere::WorldClock,
     game::{GameCamera, GameSet},
@@ -24,24 +24,29 @@ impl Plugin for VisualStylePlugin {
                 .after(GameSet::Setup)
                 .after(crate::atmosphere::initialize_clock),
         )
-        .add_systems(Update, paint_sky.after(GameSet::Presentation));
+        .add_systems(
+            Update,
+            paint_sky
+                .after(GameSet::Presentation)
+                .after(crate::weather::WeatherSet::Transition),
+        );
     }
 }
 pub(crate) fn color_grade() -> ColorGrading {
     ColorGrading {
         global: ColorGradingGlobal {
-            exposure: 0.12,
-            post_saturation: 1.14,
+            exposure: 0.1,
+            post_saturation: 1.08,
             ..default()
         },
         shadows: ColorGradingSection {
-            contrast: 0.98,
-            lift: 0.006,
+            contrast: 0.99,
+            lift: 0.008,
             ..default()
         },
         midtones: ColorGradingSection {
-            contrast: 1.05,
-            saturation: 1.04,
+            contrast: 1.04,
+            saturation: 1.02,
             ..default()
         },
         highlights: ColorGradingSection {
@@ -91,7 +96,10 @@ fn sky_texels() -> Vec<(f32, f32)> {
                         cloud = cloud.max(density);
                     }
                 }
-                texels.push((direction.y, cloud));
+                // A soft brush edge, evaluated once in direction space so cube
+                // boundaries cannot introduce seams. No animated cloud noise.
+                let brush = (direction.x * 27. + direction.z * 18. + direction.y * 19.).sin();
+                texels.push((direction.y, cloud * (0.94 + brush * 0.06)));
             }
         }
     }
@@ -101,13 +109,13 @@ fn sky_bytes(texels: &[(f32, f32)], hour: f32) -> Vec<u8> {
     let altitude = ((hour - 6.) / 24. * std::f32::consts::TAU).sin();
     let day = ((altitude + 0.12) / 0.42).clamp(0., 1.);
     let sunset = (1. - (altitude.abs() / 0.45).clamp(0., 1.)) * day;
-    let zenith = Vec3::new(0.012, 0.025, 0.065).lerp(Vec3::new(0.16, 0.36, 0.58), day);
+    let zenith = Vec3::new(0.012, 0.025, 0.065).lerp(Vec3::new(0.18, 0.42, 0.61), day);
     let horizon = Vec3::new(0.055, 0.075, 0.12)
-        .lerp(Vec3::new(0.68, 0.77, 0.78), day)
-        .lerp(Vec3::new(0.88, 0.48, 0.28), sunset * 0.7);
+        .lerp(Vec3::new(0.76, 0.8, 0.75), day)
+        .lerp(Vec3::new(0.91, 0.54, 0.3), sunset * 0.7);
     let clouds = Vec3::new(0.06, 0.075, 0.11)
-        .lerp(Vec3::new(0.84, 0.87, 0.83), day)
-        .lerp(Vec3::new(0.91, 0.66, 0.45), sunset * 0.6);
+        .lerp(Vec3::new(0.89, 0.88, 0.79), day)
+        .lerp(Vec3::new(0.96, 0.7, 0.43), sunset * 0.6);
     texels
         .iter()
         .flat_map(|&(height, cloud)| {
@@ -167,22 +175,62 @@ fn setup(
 }
 fn paint_sky(
     clock: Res<WorldClock>,
+    weather: Option<Res<crate::weather::WeatherState>>,
     mut sky: ResMut<PaintedSky>,
     mut cameras: Query<&mut Skybox, With<GameCamera>>,
 ) {
     let index = (clock.hour / 24. * SKY_STEPS as f32) as usize % SKY_STEPS;
-    if sky.index == index {
-        return;
-    }
+    let changed = sky.index != index;
     sky.index = index;
+    let transmission = weather
+        .as_deref()
+        .map_or(1., |weather| weather.sky_transmission());
     for mut camera in &mut cameras {
-        camera.image = Some(sky.images[index].clone());
+        if changed {
+            camera.image = Some(sky.images[index].clone());
+        }
+        // The preloaded painted day/night palette remains allocation-free;
+        // actual moving cloud layers live in weather.rs above the environment.
+        // Apply cover even when the clock has not advanced to another palette.
+        camera.brightness = 1200. * transmission;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_cover_updates_sky_brightness_without_advancing_the_day_palette() {
+        let mut app = App::new();
+        let clock = WorldClock::default();
+        let index = (clock.hour / 24. * SKY_STEPS as f32) as usize % SKY_STEPS;
+        let mut weather = crate::weather::WeatherState::default();
+        weather.cloud_cover = 1.;
+        weather.rain = 1.;
+        weather.tornado = 1.;
+        let expected = weather.sky_transmission() * 1200.;
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(clock)
+            .insert_resource(weather)
+            .insert_resource(PaintedSky {
+                images: vec![],
+                index,
+            })
+            .add_systems(Update, paint_sky);
+        let camera = app.world_mut().spawn((GameCamera, Skybox::default())).id();
+        app.update();
+        assert_eq!(
+            app.world().get::<Skybox>(camera).unwrap().brightness,
+            expected
+        );
+        app.world_mut()
+            .resource_mut::<crate::weather::WeatherState>()
+            .cloud_cover = 0.;
+        app.update();
+        assert!(app.world().get::<Skybox>(camera).unwrap().brightness > expected);
+        assert_eq!(app.world().resource::<PaintedSky>().index, index);
+    }
+
     #[test]
     fn painted_sky_has_six_faces_and_distinct_day_dusk_night_colors() {
         let texels = sky_texels();

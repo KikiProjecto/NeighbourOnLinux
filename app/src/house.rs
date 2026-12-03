@@ -1,4 +1,4 @@
-//! Authored Act 3 inspired blockout. Not a one-to-one map or extracted game assets.
+//! Original crooked domestic architecture over the authored, navigable blockout.
 use crate::world::{
     BASEMENT_DOOR, FLOOR_Y, FREEZER, GENERATOR, HousePlan, Paint::*, STOREY, TRAIN_SWITCH,
     WINDMILL_SWITCH,
@@ -12,7 +12,11 @@ pub fn build(h: &mut HousePlan) {
     interiors(h);
     impossible_additions(h);
     mystery_rooms(h);
+    domestic_details(h);
     navigation(h);
+    // Append service spaces after the existing fixtures: their saved piece-index
+    // identities stay stable, and all new outdoor geometry remains aboveground.
+    crate::environment::build(h);
     h.underground_start = h.pieces.len();
     underground::build(h);
 }
@@ -81,13 +85,30 @@ fn neighborhood(h: &mut HousePlan) {
             );
         }
         for i in 0..48 {
-            h.block(
-                "Side fence",
-                Vec3::new(side * 19.5, 0.62, 14.6 - i as f32 * 0.65),
-                Vec3::new(0.14, 1.24, 0.16),
-                White,
-                true,
-            );
+            let z = 14.6 - i as f32 * 0.65;
+            let gateway = if side < 0. {
+                crate::environment::WEST_GATE
+            } else {
+                crate::environment::EAST_GATE
+            };
+            if (z - gateway.z).abs() < 1.65 {
+                // Reuse each removed picket's piece slot for ground dressing.
+                // Removing slots would renumber every later saved fixture.
+                h.deco(
+                    "Open service gate paving",
+                    Vec3::new(side * 19.5, 0.02, z),
+                    Vec3::new(1.2, 0.04, 0.54),
+                    Concrete,
+                );
+            } else {
+                h.block(
+                    "Side fence",
+                    Vec3::new(side * 19.5, 0.62, z),
+                    Vec3::new(0.14, 1.24, 0.16),
+                    White,
+                    true,
+                );
+            }
         }
     }
     h.block(
@@ -110,16 +131,16 @@ fn neighborhood(h: &mut HousePlan) {
         Red,
     );
     for (x, z, s) in [
-        (-26., 3., 1.3),
-        (27., -9., 1.5),
-        (-28., -20., 1.8),
+        (-38., 3., 1.3),
+        (39., -21., 1.5),
+        (-39., -21., 1.8),
         (25., 15., 1.1),
         (-33., 32., 1.4),
         (35., 32., 1.5),
     ] {
         tree(h, Vec3::new(x, 0., z), s);
     }
-    for (x, z) in [(-35., -5.), (36., -7.), (-33., 43.), (34., 44.)] {
+    for (x, z) in [(-52., -8.), (52., -8.), (-33., 43.), (34., 44.)] {
         distant_house(h, x, z);
     }
     // Abandoned red car beside the house, with tires and cream window frames.
@@ -231,7 +252,7 @@ fn landscape(h: &mut HousePlan) {
         }
         for i in 0..9 {
             let p = Vec3::new(
-                side * (22. + (i % 2) as f32 * 1.2),
+                side * (38. + (i % 2) as f32 * 1.2),
                 0.12,
                 -29. + i as f32 * 6.6,
             );
@@ -608,25 +629,39 @@ fn front_bay(h: &mut HousePlan, p: Vec3, width: f32, paint: crate::world::Paint)
     window(h, p + Vec3::new(0., 1.86, 0.17), window_width, 1.72);
 }
 fn window(h: &mut HousePlan, p: Vec3, w: f32, height: f32) {
-    // Openable-looking windows are intentionally unglazed routes in this blockout.
-    for x in [-w * 0.5, w * 0.5] {
-        h.deco(
+    // Casings lean into the surrounding wall, leaving the unglazed route clear.
+    for sign in [-1., 1.] {
+        let x = sign * (w * 0.5 + 0.025);
+        h.beam(
             "Window frame",
-            p + Vec3::new(x, 0., 0.),
-            Vec3::new(0.12, height + 0.24, 0.18),
+            p + Vec3::new(x, -height * 0.5 - 0.08, 0.),
+            p + Vec3::new(x + sign * 0.045, height * 0.5 + 0.08, 0.),
+            0.14,
             White,
         );
     }
     for y in [-height * 0.5, height * 0.5] {
-        h.deco(
+        h.rotated(
             "Window frame",
             p + Vec3::new(0., y, 0.),
             Vec3::new(w + 0.24, 0.12, 0.18),
+            Quat::from_rotation_z(if y > 0. { 0.025 } else { -0.012 }),
             White,
         );
     }
-    h.deco("Window mullion", p, Vec3::new(0.06, height, 0.1), Cream);
-    h.deco("Window crossbar", p, Vec3::new(w, 0.06, 0.1), Cream);
+    // The sash is parked against the casing instead of floating across a route.
+    h.deco(
+        "Window mullion",
+        p + Vec3::new(-w * 0.5 - 0.065, 0., 0.1),
+        Vec3::new(0.06, height, 0.1),
+        Cream,
+    );
+    h.deco(
+        "Window crossbar",
+        p + Vec3::new(0., height * 0.5 + 0.075, 0.1),
+        Vec3::new(w + 0.24, 0.06, 0.1),
+        Cream,
+    );
     h.deco(
         "Window drip sill",
         p + Vec3::new(0., -height * 0.5 - 0.1, 0.07),
@@ -1270,6 +1305,411 @@ fn impossible_additions(h: &mut HousePlan) {
     }
 }
 
+/// Append static dressing after authored props so their names, transforms and
+/// relative ordering remain intact. These helpers never add collision or rooms.
+fn domestic_details(h: &mut HousePlan) {
+    facade_repairs(h);
+    room_finishes(h);
+    door_casing(h, Vec3::new(0., FLOOR_Y, 8.24), 2.8, 2.8);
+    door_casing(h, BASEMENT_DOOR + Vec3::new(0., -1.3, 0.26), 2.4, 2.6);
+    for door in crate::items::MysteryDoor::ALL {
+        door_casing(h, door.center() + Vec3::new(0., -1.3, 0.25), 2.4, 2.6);
+    }
+}
+
+fn facade_repairs(h: &mut HousePlan) {
+    for level in 0..5 {
+        let y = FLOOR_Y + level as f32 * STOREY;
+        let left = if level == 4 { -4.1 } else { -12.1 };
+        // A narrow dark reveal under the existing cream cornice adds depth at
+        // street distance; only the decorative edge sags, never the floor.
+        h.beam(
+            "Uneven cornice shadow",
+            Vec3::new(left, y + 3.35, 8.31),
+            Vec3::new(12.2, y + 3.43, 8.31),
+            0.075,
+            DarkWood,
+        );
+        let x = if level % 2 == 0 && level != 4 {
+            -6.6
+        } else {
+            6.6
+        };
+        for course in 0..2 {
+            let p = Vec3::new(x, y + 1.45 + course as f32 * 0.23, 8.18);
+            let rotation = Quat::from_rotation_z(0.035 * (course as f32 * 2. - 1.));
+            h.rotated(
+                "Replacement clapboard",
+                p,
+                Vec3::new(1.25, 0.19, 0.07),
+                rotation,
+                if course == 0 { Wood } else { PaleBlue },
+            );
+            for sign in [-1., 1.] {
+                h.deco(
+                    "Clapboard nail",
+                    p + rotation * Vec3::new(sign * 0.49, 0., 0.045),
+                    Vec3::new(0.035, 0.035, 0.02),
+                    Metal,
+                );
+            }
+        }
+        // Only one bay per floor gets mismatched shutters: a readable accent,
+        // with all boards outside the window's original opening.
+        let bay = [-9., 9., -4.5, 4.5, 9.][level];
+        for side in [-1., 1.] {
+            let p = Vec3::new(bay + side * 1.11, y + 1.86, 8.23);
+            let rotation = Quat::from_rotation_z(side * 0.065);
+            h.rotated(
+                "Narrow salvaged shutter",
+                p,
+                Vec3::new(0.32, 1.65, 0.09),
+                rotation,
+                if level % 2 == 0 { Teal } else { Wood },
+            );
+            for dy in [-0.53, 0.53] {
+                h.rotated(
+                    "Shutter strap",
+                    p + rotation * Vec3::new(0., dy, 0.06),
+                    Vec3::new(0.39, 0.065, 0.04),
+                    rotation,
+                    Cream,
+                );
+            }
+        }
+    }
+    // Small triangular knees emphasize the existing leaning porch posts.
+    for x in [-4.6, 4.6] {
+        h.beam(
+            "Porch knee brace",
+            Vec3::new(x + 0.13, 2.22, 10.5),
+            Vec3::new(x - x.signum() * 0.6, 3.03, 10.5),
+            0.14,
+            Cream,
+        );
+    }
+    // Three proud seams on the already-authored drain imply hand-fitted joints.
+    for y in [4.1, 8.2, 11.8] {
+        h.deco(
+            "Drain repair collar",
+            Vec3::new(-12.8, y, 6.),
+            Vec3::new(0.64, 0.13, 0.64),
+            DarkWood,
+        );
+    }
+}
+
+fn door_casing(h: &mut HousePlan, foot: Vec3, width: f32, height: f32) {
+    for side in [-1., 1.] {
+        let x = side * (width * 0.5 + 0.09);
+        h.beam(
+            "Repaired door casing",
+            foot + Vec3::new(x, 0.04, 0.),
+            foot + Vec3::new(x + side * 0.045, height + 0.07, 0.),
+            0.15,
+            Cream,
+        );
+    }
+    h.rotated(
+        "Crooked door crown",
+        foot + Vec3::Y * (height + 0.18),
+        Vec3::new(width + 0.55, 0.18, 0.23),
+        Quat::from_rotation_z(0.025),
+        White,
+    );
+    h.deco(
+        "Door crown shadow",
+        foot + Vec3::new(0., height + 0.31, -0.015),
+        Vec3::new(width + 0.7, 0.055, 0.27),
+        DarkWood,
+    );
+}
+
+fn room_finishes(h: &mut HousePlan) {
+    // Large, shallow fields give rooms identity without filling the walkable
+    // space. The gallery finish sits behind the existing interactive paintings.
+    for (level, x, width) in [(0, -8.5, 6.5), (1, -8., 6.5), (2, -0.5, 22.5)] {
+        let y = FLOOR_Y + level as f32 * STOREY;
+        // Shared box UVs span a whole piece. Narrow paper sheets keep the
+        // repeat at domestic scale instead of stretching across an entire wall.
+        let sheets = (width / 1.8_f32).ceil() as usize;
+        let sheet_width = width / sheets as f32;
+        for sheet in 0..sheets {
+            h.deco(
+                "Faded wallpaper field",
+                Vec3::new(
+                    x - width * 0.5 + (sheet as f32 + 0.5) * sheet_width,
+                    y + 1.85,
+                    -9.85,
+                ),
+                Vec3::new(sheet_width, 2.85, 0.035),
+                Wallpaper,
+            );
+        }
+        h.deco(
+            "Interior skirting",
+            Vec3::new(x, y + 0.18, -9.79),
+            Vec3::new(width, 0.24, 0.1),
+            Cream,
+        );
+        h.rotated(
+            "Wallpaper picture rail",
+            Vec3::new(x, y + 3.02, -9.78),
+            Vec3::new(width, 0.065, 0.12),
+            Quat::from_rotation_z(0.003),
+            DarkWood,
+        );
+    }
+    let y = FLOOR_Y;
+    // Sink backsplash: broad enamel panels, a few grout joints and one old
+    // replacement tile. Keep the tap, kettle, pulls and freezer face exposed.
+    h.deco(
+        "Kitchen enamel backsplash",
+        Vec3::new(-4.55, y + 1.66, -9.82),
+        Vec3::new(6.3, 1.05, 0.05),
+        PaleBlue,
+    );
+    for x in [-7.15, -5.85, -4.55, -3.25, -1.95] {
+        h.deco(
+            "Backsplash grout",
+            Vec3::new(x, y + 1.66, -9.785),
+            Vec3::new(0.025, 1.05, 0.025),
+            Cream,
+        );
+    }
+    h.deco(
+        "Backsplash grout",
+        Vec3::new(-4.55, y + 1.66, -9.785),
+        Vec3::new(6.3, 0.025, 0.025),
+        Cream,
+    );
+    h.rotated(
+        "Replacement enamel tile",
+        Vec3::new(-3.9, y + 1.93, -9.76),
+        Vec3::new(1.23, 0.47, 0.025),
+        Quat::from_rotation_z(-0.025),
+        White,
+    );
+    for i in 0..4 {
+        h.deco(
+            "Lower cupboard inset",
+            Vec3::new(-6.6 + i as f32 * 1.4, y + 0.32, -8.28),
+            Vec3::new(1.08, 0.45, 0.035),
+            PaleBlue,
+        );
+    }
+    for x in [-6.8, -6.4] {
+        h.pipe(
+            Vec3::new(x, y + 1.07, -9.25),
+            Vec3::new(x, y + 1.37, -9.25),
+            0.105,
+            Teal,
+        );
+        h.deco(
+            "Pantry jar lid",
+            Vec3::new(x, y + 1.39, -9.25),
+            Vec3::new(0.23, 0.045, 0.23),
+            Cream,
+        );
+    }
+    // The repair runs toward the refrigerator's rear, not across its keycard
+    // target. It is scenery and makes no claim to implement a new power puzzle.
+    surface_cable(
+        h,
+        &[
+            Vec3::new(-9.7, y + 1.4, -9.74),
+            Vec3::new(-9.7, y + 2.85, -9.74),
+            Vec3::new(-7.3, y + 2.77, -9.74),
+            Vec3::new(-6.6, y + 2.85, -9.74),
+        ],
+    );
+
+    let y = FLOOR_Y + STOREY;
+    h.deco(
+        "Workshop tool board",
+        Vec3::new(-8., y + 1.95, -9.73),
+        Vec3::new(3.6, 1.25, 0.11),
+        Wood,
+    );
+    for (x, tilt) in [(-9.1, 0.1), (-8.45, -0.12), (-7.8, 0.05)] {
+        h.rotated(
+            "Hanging tool handle",
+            Vec3::new(x, y + 1.88, -9.63),
+            Vec3::new(0.075, 0.55, 0.07),
+            Quat::from_rotation_z(tilt),
+            DarkWood,
+        );
+        h.deco(
+            "Hanging tool head",
+            Vec3::new(x, y + 2.15, -9.62),
+            Vec3::new(0.28, 0.12, 0.08),
+            Metal,
+        );
+    }
+    paper_stack(h, Vec3::new(-6.85, y + 1.028, -7.05));
+    for i in 0..3 {
+        h.rotated(
+            "Workbench timber offcut",
+            Vec3::new(-9.1, y + 1.05 + i as f32 * 0.065, -6.9),
+            Vec3::new(0.65, 0.06, 0.19),
+            Quat::from_rotation_y(-0.22 + i as f32 * 0.16),
+            Cream,
+        );
+    }
+    let patch = Vec3::new(-7.45, y + 1.055, 4.);
+    let patch_rotation = Quat::from_rotation_y(0.08);
+    h.rotated(
+        "Sewn quilt patch",
+        patch,
+        Vec3::new(0.72, 0.025, 0.8),
+        patch_rotation,
+        Cream,
+    );
+    for side in [-1., 1.] {
+        for (offset, size) in [
+            (
+                Vec3::new(side * 0.29, 0.016, 0.),
+                Vec3::new(0.018, 0.008, 0.66),
+            ),
+            (
+                Vec3::new(0., 0.016, side * 0.33),
+                Vec3::new(0.6, 0.008, 0.018),
+            ),
+        ] {
+            h.rotated(
+                "Quilt patch seam",
+                patch + patch_rotation * offset,
+                size,
+                patch_rotation,
+                Wood,
+            );
+        }
+    }
+    h.deco(
+        "Bathroom towel rail",
+        Vec3::new(3.25, y + 2.1, -9.72),
+        Vec3::new(1.15, 0.065, 0.12),
+        Metal,
+    );
+    h.deco(
+        "Folded bathroom towel",
+        Vec3::new(3.25, y + 1.79, -9.66),
+        Vec3::new(0.76, 0.65, 0.055),
+        PaleBlue,
+    );
+
+    let y = FLOOR_Y + 2. * STOREY;
+    paper_stack(h, Vec3::new(-8.63, y + 0.928, -7.48));
+    // Child-height paper studies use an original house-and-sun silhouette.
+    // Mount them on the west wall, clear of the dresser and picture targets.
+    for (z, tilt) in [(3.2, -0.09), (4.35, 0.08)] {
+        let p = Vec3::new(-11.83, y + 1.65, z);
+        h.rotated(
+            "Child paper study",
+            p,
+            Vec3::new(0.025, 0.8, 0.65),
+            Quat::from_rotation_x(tilt),
+            Cream,
+        );
+        h.deco(
+            "Paper study house",
+            p + Vec3::new(0.025, -0.08, 0.),
+            Vec3::new(0.025, 0.25, 0.29),
+            Teal,
+        );
+        for side in [-1., 1.] {
+            h.beam(
+                "Paper study roof",
+                p + Vec3::new(0.025, 0.045, side * 0.18),
+                p + Vec3::new(0.025, 0.2, 0.),
+                0.035,
+                Red,
+            );
+        }
+        h.sphere(
+            "Paper study sun",
+            p + Vec3::new(0.025, 0.2, 0.17),
+            Vec3::new(0.018, 0.09, 0.09),
+            Orange,
+        );
+    }
+
+    let y = FLOOR_Y + 4. * STOREY;
+    // A wall-mounted service run and splice plate belong to the generator.
+    // Nothing hangs over the switch, ladder, doorway or central landing.
+    h.deco(
+        "Generator splice plate",
+        Vec3::new(-10.65, y + 1.9, -9.74),
+        Vec3::new(0.48, 0.65, 0.14),
+        Metal,
+    );
+    surface_cable(
+        h,
+        &[
+            Vec3::new(-10.65, y + 2.24, -9.63),
+            Vec3::new(-10.65, y + 2.95, -9.63),
+            Vec3::new(-8.8, y + 2.86, -9.63),
+            Vec3::new(GENERATOR.x, y + 2.94, -9.63),
+            Vec3::new(GENERATOR.x, y + 2.12, -9.63),
+        ],
+    );
+    for x in [-9., -6., -3.] {
+        for side in [-1., 1.] {
+            h.deco(
+                "Greenhouse planter rim",
+                Vec3::new(x, y + 0.63, 4. + side * 0.96),
+                Vec3::new(2.08, 0.065, 0.12),
+                Wood,
+            );
+        }
+        h.deco(
+            "Planter label stake",
+            Vec3::new(x + 0.65, y + 0.82, 4.7),
+            Vec3::new(0.045, 0.44, 0.045),
+            Wood,
+        );
+        h.rotated(
+            "Planter nursery label",
+            Vec3::new(x + 0.65, y + 1.02, 4.73),
+            Vec3::new(0.32, 0.17, 0.035),
+            Quat::from_rotation_z(-0.1),
+            Cream,
+        );
+    }
+}
+
+fn paper_stack(h: &mut HousePlan, p: Vec3) {
+    for i in 0..3 {
+        h.rotated(
+            "Loose household papers",
+            p + Vec3::new(i as f32 * 0.012, i as f32 * 0.018, 0.),
+            Vec3::new(0.36, 0.014, 0.48),
+            Quat::from_rotation_y(0.12 - i as f32 * 0.09),
+            if i == 0 { Teal } else { Cream },
+        );
+    }
+}
+
+fn surface_cable(h: &mut HousePlan, points: &[Vec3]) {
+    for pair in points.windows(2) {
+        h.beam(
+            "Surface-mounted service cable",
+            pair[0],
+            pair[1],
+            0.025,
+            Black,
+        );
+    }
+    for &point in points {
+        h.deco(
+            "Service cable saddle",
+            point + Vec3::Z * 0.02,
+            Vec3::new(0.12, 0.045, 0.035),
+            Cream,
+        );
+    }
+}
+
 fn table(h: &mut HousePlan, p: Vec3, size: Vec3) {
     h.block(
         "Tabletop",
@@ -1446,17 +1886,24 @@ fn navigation(h: &mut HousePlan) {
     h.link(living, kitchen);
     let yard_west = h.node(Vec3::new(-15., 0., 12.));
     h.link(outside, yard_west);
-    let yard_east = h.node(Vec3::new(17., 0., 12.));
+    // Give the parked car's southeast corner full standing-body clearance.
+    let yard_east = h.node(crate::environment::EAST_YARD);
     h.link(outside, yard_east);
     h.patrol = vec![living, kitchen, front, yard_east, front, yard_west];
-    let mut last_landing = front;
+    // Hall tables occupy z 5.15..6.25 and a bedroom bed reaches z -7.35.
+    // Keep the side approaches inside those furniture edges with full-body
+    // clearance; the actual stair tread endpoints retain their authored z.
+    let front_approach = h.node(Vec3::new(0., FLOOR_Y, 4.3));
+    h.link(front, front_approach);
+    let mut last_landing = front_approach;
     for level in 0usize..5 {
         let base = FLOOR_Y + level as f32 * STOREY;
         let ascending_back = level.is_multiple_of(2);
         let x = if ascending_back { 6.5 } else { 9.6 };
         let start_z = if ascending_back { 5.2 } else { -7.2 };
         let end_z = if ascending_back { -7.2 } else { 5.2 };
-        let corridor = h.node(Vec3::new(4.0, base, start_z));
+        let corridor_z = if ascending_back { 4.3 } else { -6.7 };
+        let corridor = h.node(Vec3::new(4.0, base, corridor_z));
         h.link(last_landing, corridor);
         let bottom = h.node(Vec3::new(x, base, start_z));
         h.link(corridor, bottom);
@@ -1473,11 +1920,30 @@ fn navigation(h: &mut HousePlan) {
         }
         let top = h.node(Vec3::new(x, base + STOREY, end_z));
         h.link(previous, top);
-        let landing = h.node(Vec3::new(4.0, base + STOREY, end_z));
-        h.link(top, landing);
-        let hall_front = h.node(Vec3::new(2.5, base + STOREY, 5.2));
+        // The last flight ends beside the tower wall. Its route goes around
+        // the supported east rim of the stairwell, then joins the front hall.
+        let landing_z = if level == 4 {
+            4.3
+        } else if ascending_back {
+            -6.7
+        } else {
+            4.3
+        };
+        let landing = h.node(Vec3::new(4.0, base + STOREY, landing_z));
+        if level == 4 {
+            let rim_rear = h.node(Vec3::new(11.65, base + STOREY, end_z));
+            let rim_front = h.node(Vec3::new(11.65, base + STOREY, 5.2));
+            let front_approach = h.node(Vec3::new(x, base + STOREY, 5.2));
+            h.link(top, rim_rear);
+            h.link(rim_rear, rim_front);
+            h.link(rim_front, front_approach);
+            h.link(front_approach, landing);
+        } else {
+            h.link(top, landing);
+        }
+        let hall_front = h.node(Vec3::new(2.5, base + STOREY, 4.3));
         h.link(landing, hall_front);
-        let hall_rear = h.node(Vec3::new(2.5, base + STOREY, -7.2));
+        let hall_rear = h.node(Vec3::new(2.5, base + STOREY, -6.7));
         h.link(hall_front, hall_rear);
         let room_front = h.node(Vec3::new(
             if level == 3 { -2. } else { -4. },
@@ -1666,5 +2132,56 @@ fn mystery_rooms(h: &mut HousePlan) {
             Quat::from_rotation_z(0.08 * (i as f32 - 1.)),
             DarkWood,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domestic_dressing_preserves_traversal_and_interaction_targets() {
+        let mut plan = HousePlan::default();
+        let colliders = plan.colliders.clone();
+        let rooms = plan
+            .rooms
+            .iter()
+            .map(|r| (r.name, r.bounds))
+            .collect::<Vec<_>>();
+        let navigation = plan
+            .navigation
+            .iter()
+            .map(|node| (node.pos, node.links.clone()))
+            .collect::<Vec<_>>();
+        let targets = |plan: &HousePlan| {
+            plan.pieces
+                .iter()
+                .filter(|piece| crate::props::PropKind::from_piece(piece.name).is_some())
+                .map(|piece| (piece.name, piece.transform))
+                .collect::<Vec<_>>()
+        };
+        let original_targets = targets(&plan);
+        let original_len = plan.pieces.len();
+        domestic_details(&mut plan);
+        assert_eq!(plan.colliders, colliders);
+        assert_eq!(
+            plan.rooms
+                .iter()
+                .map(|r| (r.name, r.bounds))
+                .collect::<Vec<_>>(),
+            rooms,
+        );
+        assert_eq!(
+            plan.navigation
+                .iter()
+                .map(|node| (node.pos, node.links.clone()))
+                .collect::<Vec<_>>(),
+            navigation,
+        );
+        assert_eq!(targets(&plan), original_targets);
+        // A degenerate cable/beam would introduce an invalid render transform.
+        assert!(plan.pieces[original_len..].iter().all(|piece| {
+            piece.transform.is_finite() && piece.transform.scale.cmpgt(Vec3::ZERO).all()
+        }));
     }
 }

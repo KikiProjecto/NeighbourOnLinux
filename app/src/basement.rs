@@ -2,7 +2,10 @@
 use crate::{
     ai::Neighbor,
     audio::SoundCue,
-    game::{Art, GameSet, Outcome, Session, can_interact},
+    game::{
+        Art, GameSet, InteractionSet, Outcome, Session, can_interact, install_interactions,
+        take_use_input,
+    },
     items::PuzzleProgress,
     player::Player,
     world::{CollisionWorld, Paint, Shape},
@@ -239,6 +242,10 @@ impl Default for BasementProgress {
     }
 }
 impl BasementProgress {
+    /// Bind restored progress to the current attempt without clearing it next frame.
+    pub(crate) fn bind_attempt(&mut self, attempt: u32) {
+        self.attempt = attempt;
+    }
     pub fn powered(&self) -> bool {
         self.circuits.iter().all(|on| *on)
     }
@@ -306,15 +313,11 @@ pub(crate) struct UndergroundLamp(pub usize);
 pub struct BasementPlugin;
 impl Plugin for BasementPlugin {
     fn build(&self, app: &mut App) {
+        install_interactions(app);
         map::install(app);
         app.init_resource::<BasementProgress>()
             .add_systems(Startup, (setup, signs::setup).after(GameSet::Setup))
-            .add_systems(
-                Update,
-                controls
-                    .after(GameSet::Interact)
-                    .before(GameSet::Presentation),
-            )
+            .add_systems(Update, controls.in_set(InteractionSet::Basement))
             .add_systems(
                 Update,
                 present.after(controls).before(GameSet::Presentation),
@@ -520,7 +523,7 @@ struct BasementWorld<'w> {
     collision: Res<'w, CollisionWorld>,
 }
 fn controls(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     mut session: ResMut<Session>,
     mut progress: ResMut<BasementProgress>,
     world: BasementWorld,
@@ -534,7 +537,11 @@ fn controls(
             ..default()
         };
     }
-    if session.paused || session.outcome != Outcome::Exploring || !world.gate.basement_open {
+    if session.paused
+        || session.in_scene
+        || session.outcome != Outcome::Exploring
+        || !world.gate.basement_open
+    {
         return;
     }
     let Ok(player) = players.single() else {
@@ -542,6 +549,9 @@ fn controls(
     };
     if keys.just_pressed(KeyCode::Tab) && progress.map_known {
         progress.map_open = !progress.map_open;
+    }
+    if !session.prompt.is_empty() {
+        return;
     }
     let Some(control) = CONTROLS
         .into_iter()
@@ -567,7 +577,7 @@ fn controls(
         Control::Map => "[E] Read the maintenance route board".into(),
         Control::Notes => "[E] Read the underground records".into(),
     };
-    if !keys.just_pressed(KeyCode::KeyE) {
+    if !take_use_input(&mut keys) {
         return;
     }
     let mut cue = SoundCue::Read;
@@ -640,7 +650,7 @@ fn present(
         progress,
         art,
     } = state;
-    if session.paused || session.outcome != Outcome::Exploring {
+    if session.paused || session.in_scene || session.outcome != Outcome::Exploring {
         return;
     }
     for (mut transform, is_fan) in &mut mechanisms {
@@ -795,6 +805,7 @@ mod tests {
     #[test]
     fn real_e_handler_requires_three_circuits_then_key_then_exit_and_retry_resets() {
         let mut app = App::new();
+        install_interactions(&mut app);
         app.add_plugins(MinimalPlugins)
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Session>()
@@ -808,7 +819,7 @@ mod tests {
                 ..default()
             })
             .add_message::<SoundCue>()
-            .add_systems(Update, controls);
+            .add_systems(Update, controls.in_set(InteractionSet::Basement));
         app.world_mut().spawn(Player::new(cell_center(5, 5)));
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()

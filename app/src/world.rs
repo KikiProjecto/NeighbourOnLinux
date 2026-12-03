@@ -13,6 +13,16 @@ pub const GENERATOR: Vec3 = Vec3::new(-8.0, 15.4, -7.0);
 pub const WINDMILL_SWITCH: Vec3 = Vec3::new(2.0, 22.6, -4.8);
 pub const TRAIN_SWITCH: Vec3 = Vec3::new(-8.2, 12.0, 3.0);
 
+/// Leave a small contact margin above either tower floor. The authored upper
+/// slab's arithmetic can round a few micrometres above the literal `21.72`.
+pub fn tower_landing(upper: bool) -> Vec3 {
+    Vec3::new(
+        1.8,
+        FLOOR_Y + 5. * STOREY + if upper { STOREY } else { 0. } + 0.002,
+        -6.2,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
     pub min: Vec3,
@@ -55,7 +65,21 @@ pub fn segment_hit(from: Vec3, to: Vec3, bounds: &Aabb) -> Option<f32> {
     }
     Some(near)
 }
+/// A physical ray: intact glazing and walls both obstruct this path. Acoustic
+/// callers choose their attenuation explicitly rather than borrowing sight.
 pub fn line_of_sight(from: Vec3, to: Vec3, colliders: &[Aabb]) -> bool {
+    clear_segment(from, to, colliders, |_| true)
+}
+
+fn clear_segment(
+    from: Vec3,
+    to: Vec3,
+    colliders: &[Aabb],
+    mut blocks: impl FnMut(&Aabb) -> bool,
+) -> bool {
+    if !from.is_finite() || !to.is_finite() {
+        return false;
+    }
     // Most authored solids are nowhere near a short sight/sound ray. Reject
     // them with six scalar bounds checks before doing the segment/AABB test.
     // Keep touching bounds as candidates: segment_hit treats boundaries as hits.
@@ -65,7 +89,7 @@ pub fn line_of_sight(from: Vec3, to: Vec3, colliders: &[Aabb]) -> bool {
         if bounds.max.cmplt(ray_min).any() || bounds.min.cmpgt(ray_max).any() {
             return false;
         }
-        segment_hit(from, to, bounds).is_some()
+        blocks(bounds) && segment_hit(from, to, bounds).is_some()
     })
 }
 
@@ -305,6 +329,17 @@ impl HousePlan {
             .map(|(id, _)| id)
     }
     pub fn route(&self, start: Vec3, end: Vec3) -> Vec<Vec3> {
+        self.route_where(start, end, |_, _| true)
+    }
+
+    /// Search only links permitted by the actor and the current collision state.
+    /// The authored graph remains reusable for actors with different abilities.
+    pub fn route_where(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mut can_traverse: impl FnMut(Vec3, Vec3) -> bool,
+    ) -> Vec<Vec3> {
         let (Some(start_id), Some(end_id)) = (self.nearest_node(start), self.nearest_node(end))
         else {
             return vec![];
@@ -317,7 +352,9 @@ impl HousePlan {
                 break;
             }
             for &next in &self.navigation[id].links {
-                if previous[next].is_none() {
+                if previous[next].is_none()
+                    && can_traverse(self.navigation[id].pos, self.navigation[next].pos)
+                {
                     previous[next] = Some(id);
                     queue.push_back(next);
                 }
@@ -345,13 +382,45 @@ fn nav_distance(a: Vec3, b: Vec3) -> f32 {
 #[derive(Resource, Default)]
 pub struct CollisionWorld {
     pub solids: Vec<Aabb>,
+    /// Exact bounds from the known intact pane list, never inferred from size
+    /// or coordinates. Rebuilt together with the physical glass overlay.
+    pub sight_transmitting: Vec<Aabb>,
     pub static_count: usize,
     pub loose_boxes: Vec<(Entity, Aabb)>,
+}
+impl CollisionWorld {
+    /// Optical visibility uses the pane identities installed by the glass overlay.
+    /// Those panes remain solid for movement, action reach and acoustic queries.
+    pub fn visible(&self, from: Vec3, to: Vec3) -> bool {
+        clear_segment(from, to, &self.solids, |bounds| {
+            !self.sight_transmitting.contains(bounds)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_tower_ladder_landings_clear_the_authored_floor_and_headroom() {
+        let plan = HousePlan::default();
+        for upper in [false, true] {
+            let player = crate::player::Player::new(tower_landing(upper));
+            assert!(
+                !plan
+                    .colliders
+                    .iter()
+                    .any(|solid| player.aabb().overlaps(solid))
+            );
+            let foot_probe =
+                Aabb::from_center(player.pos - Vec3::Y * 0.02, Vec3::new(0.5, 0.05, 0.5));
+            assert!(
+                plan.colliders
+                    .iter()
+                    .any(|solid| foot_probe.overlaps(solid))
+            );
+        }
+    }
     #[test]
     fn broad_phase_line_of_sight_matches_full_segment_checks() {
         let mut boxes = Vec::new();
@@ -393,6 +462,32 @@ mod tests {
                 .iter()
                 .any(|bounds| segment_hit(from, to, bounds).is_some());
             assert_eq!(line_of_sight(from, to, &boxes), expected);
+        }
+    }
+    #[test]
+    fn optical_transmission_uses_known_panes_without_hiding_opaque_solids() {
+        let pane = Aabb::from_center(Vec3::new(37., 4., -13.), Vec3::new(2., 2., 0.08));
+        let mut collision = CollisionWorld {
+            solids: vec![pane],
+            sight_transmitting: vec![pane],
+            ..default()
+        };
+        let center = (pane.min + pane.max) * 0.5;
+        for direction in [-1., 1.] {
+            let from = center - Vec3::Z * (2. * direction);
+            let to = center + Vec3::Z * (2. * direction);
+            assert!(collision.visible(from, to));
+            assert!(!line_of_sight(from, to, &collision.solids));
+        }
+        // An identically shaped opaque obstruction is still opaque; shape and
+        // authored world coordinates do not determine transmission.
+        collision
+            .solids
+            .push(Aabb::from_center(center + Vec3::Z, pane.max - pane.min));
+        for direction in [-1., 1.] {
+            let from = center - Vec3::Z * (2. * direction);
+            let to = center + Vec3::Z * (2. * direction);
+            assert!(!collision.visible(from, to));
         }
     }
     #[test]

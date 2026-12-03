@@ -1,21 +1,32 @@
 mod ai;
 mod atmosphere;
 mod audio;
+mod avatar;
 mod basement;
 mod capture;
 mod character;
 mod effects;
+mod environment;
+mod equipment;
+mod finish;
 mod game;
+mod glass;
 mod house;
 mod items;
 mod materials;
+mod mechanisms;
 mod motion;
 mod music;
 mod performance;
 mod player;
 mod props;
+mod save;
+mod scenes;
+mod sculpt;
+mod secrets;
 mod ui;
 mod visuals;
+mod weather;
 mod world;
 
 use bevy::{prelude::*, window::PresentMode};
@@ -37,6 +48,12 @@ pub struct LaunchOptions {
     pub showcase: bool,
     pub profile_encounter: Option<String>,
     pub controls: bool,
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+    pub reduced_motion: bool,
+    pub data_dir: Option<std::path::PathBuf>,
+    pub menu_preview: bool,
+    pub weather: weather::WeatherMode,
 }
 
 impl Default for LaunchOptions {
@@ -56,7 +73,25 @@ impl Default for LaunchOptions {
             showcase: false,
             profile_encounter: None,
             controls: false,
+            mouse_sensitivity: 1.,
+            invert_y: false,
+            reduced_motion: false,
+            data_dir: None,
+            menu_preview: false,
+            weather: default(),
         }
+    }
+}
+
+impl LaunchOptions {
+    /// Diagnostic runs must not read or write a player's saves or preferences.
+    pub fn interactive(&self) -> bool {
+        !self.overview
+            && !self.menu_preview
+            && self.inspect.is_none()
+            && self.screenshot.is_none()
+            && self.frames.is_none()
+            && self.profile_encounter.is_none()
     }
 }
 
@@ -74,6 +109,12 @@ pub enum Inspection {
     Basement,
     BasementLab,
     BasementVault,
+    ServiceGarden,
+    Garage,
+    Courtyard,
+    Equipment,
+    Glass,
+    Weather,
 }
 impl std::str::FromStr for Inspection {
     type Err = String;
@@ -91,13 +132,20 @@ impl std::str::FromStr for Inspection {
             "basement" => Ok(Self::Basement),
             "basement-lab" => Ok(Self::BasementLab),
             "basement-vault" => Ok(Self::BasementVault),
-            _ => Err("--view expects workshop, archive, station, tower, kitchen, living-room, bathroom, gallery, neighbor, basement, basement-lab or basement-vault".into()),
+            "service-garden" => Ok(Self::ServiceGarden),
+            "garage" => Ok(Self::Garage),
+            "courtyard" => Ok(Self::Courtyard),
+            "equipment" => Ok(Self::Equipment),
+            "glass" => Ok(Self::Glass),
+            "weather" => Ok(Self::Weather),
+            _ => Err("--view expects workshop, archive, station, tower, kitchen, living-room, bathroom, gallery, neighbor, basement, basement-lab, basement-vault, service-garden, garage, courtyard, equipment, glass or weather".into()),
         }
     }
 }
 
 fn main() -> AppExit {
-    let (options, self_test) = match parse_args(std::env::args().skip(1)) {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let (mut options, self_test) = match parse_args(arguments.iter().cloned()) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("{error}");
@@ -108,6 +156,7 @@ fn main() -> AppExit {
         capture::self_test();
         return AppExit::Success;
     }
+    save::load_preferences(&mut options, &arguments);
     let profiling = options.profile_encounter.is_some();
     let quiet = options.quiet;
     let low_graphics = options.low_graphics;
@@ -155,16 +204,29 @@ fn main() -> AppExit {
         app.init_asset::<AudioSource>();
     }
     app.add_plugins((
-        NeighborhoodPlugin,
+        (
+            NeighborhoodPlugin,
+            environment::EnvironmentPlugin,
+            equipment::EquipmentPlugin,
+            mechanisms::MechanismsPlugin,
+            glass::GlassPlugin,
+            weather::WeatherPlugin,
+            sculpt::SculptPlugin,
+            finish::FinishPlugin,
+        ),
         basement::BasementPlugin,
         props::PropsPlugin,
         character::CharacterPlugin,
+        avatar::AvatarPlugin,
         effects::EffectsPlugin,
         atmosphere::AtmospherePlugin,
         visuals::VisualStylePlugin,
         ui::HudPlugin,
         audio::SoundPlugin,
         capture::CapturePlugin,
+        secrets::SecretsPlugin,
+        scenes::ScenesPlugin,
+        save::SavePlugin,
     ));
     if profiling {
         app.add_plugins(performance::EncounterProfilePlugin);
@@ -182,6 +244,33 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(LaunchOptions, 
             "--quiet" => options.quiet = true,
             "--low-graphics" => options.low_graphics = true,
             "--controls" => options.controls = true,
+            "--menu-preview" => options.menu_preview = true,
+            "--reduced-motion" => options.reduced_motion = true,
+            "--weather" => {
+                options.weather = args
+                    .next()
+                    .ok_or("--weather requires dynamic, clear, rain, storm or tornado")?
+                    .parse()?;
+            }
+            "--invert-y" => options.invert_y = true,
+            "--data-dir" => {
+                let path = args.next().ok_or("--data-dir requires a directory")?;
+                if path.is_empty() {
+                    return Err("--data-dir requires a nonempty directory".into());
+                }
+                options.data_dir = Some(path.into());
+            }
+            "--mouse-sensitivity" => {
+                let value: f32 = args
+                    .next()
+                    .ok_or("--mouse-sensitivity requires a number in [0.3,2]")?
+                    .parse()
+                    .map_err(|_| "--mouse-sensitivity requires a number in [0.3,2]")?;
+                if !value.is_finite() || !(0.3..=2.).contains(&value) {
+                    return Err("--mouse-sensitivity must be in [0.3,2]".into());
+                }
+                options.mouse_sensitivity = value;
+            }
             "--profile-encounter" => {
                 options.profile_encounter = Some(
                     args.next()
@@ -244,7 +333,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(LaunchOptions, 
             }
             "--help" | "-h" => {
                 println!(
-                    "hello-neighbor [--self-test] [--screenshot file.png] [--overview] [--frames N] [--quiet] [--low-graphics] [--controls] [--music-volume 0..1] [--ambience-volume 0..1] [--effects-volume 0..1] [--view workshop|archive|station|tower|kitchen|living-room|bathroom|gallery|neighbor|basement|basement-lab|basement-vault] [--showcase] [--time HOUR] [--day-length SECONDS] [--profile-encounter report.csv]\nWASD move · mouse look · Space jump · Shift run · Ctrl crouch · E interact\nQ drop · G throw · Tab basement map · F flashlight · H help · M music on/off · Esc release/pause · click resume · R retry"
+                    "hello-neighbor [--self-test] [--screenshot file.png] [--overview] [--frames N] [--quiet] [--low-graphics] [--controls] [--music-volume 0..1] [--ambience-volume 0..1] [--effects-volume 0..1] [--mouse-sensitivity 0.3..2] [--invert-y] [--reduced-motion] [--data-dir directory] [--menu-preview] [--weather dynamic|clear|rain|storm|tornado] [--view workshop|archive|station|tower|kitchen|living-room|bathroom|gallery|neighbor|basement|basement-lab|basement-vault|service-garden|garage|courtyard|equipment|glass|weather] [--showcase] [--time HOUR] [--day-length SECONDS] [--profile-encounter report.csv]\nWASD move · mouse look · Space jump · Shift run · Ctrl crouch · E interact\nQ drop · G throw · V place · U umbrella open/close · L lighter on/off · B crowbar glass · Tab basement map · F flashlight · H help · M music on/off · Esc pause · R retry · menus: arrows/Enter · scenes: Space/Esc skip"
                 );
                 std::process::exit(0);
             }
@@ -253,6 +342,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(LaunchOptions, 
     }
     if options.inspect.is_some() && options.screenshot.is_none() {
         return Err("--view is a screenshot inspection option; add --screenshot file.png".into());
+    }
+    if options.menu_preview && (options.screenshot.is_none() && options.frames.is_none()) {
+        return Err("--menu-preview requires --screenshot or --frames".into());
+    }
+    if options.menu_preview
+        && (options.inspect.is_some() || options.overview || options.profile_encounter.is_some())
+    {
+        return Err("--menu-preview cannot be combined with a world inspection or profile".into());
     }
     if options.showcase && (options.screenshot.is_none() || options.inspect.is_none()) {
         return Err("--showcase requires --view and --screenshot".into());
@@ -292,6 +389,14 @@ mod tests {
             vec!["--ambience-volume", "inf"],
             vec!["--effects-volume", "1.1"],
             vec!["--effects-volume", "oops"],
+            vec!["--mouse-sensitivity", "NaN"],
+            vec!["--mouse-sensitivity", "0"],
+            vec!["--mouse-sensitivity"],
+            vec!["--data-dir", ""],
+            vec!["--menu-preview"],
+            vec!["--menu-preview", "--frames", "1", "--overview"],
+            vec!["--weather"],
+            vec!["--weather", "unknown"],
         ] {
             assert!(parse_args(args.into_iter().map(str::to_owned)).is_err());
         }
