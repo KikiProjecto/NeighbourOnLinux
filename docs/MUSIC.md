@@ -17,16 +17,19 @@ The score changes automatically with gameplay. It is separate from footsteps, ap
 | Captured | A descending, subdued theme under the result screen |
 | Underground labyrinth exploration | Low, sparse notes and a distinct enclosed-space motif |
 | Escaped through the underground service exit | A brighter closing motif |
+| Heavy cloud cover | A quieter, unsettled overcast motif |
+| Rain | A soft rain motif beneath important feedback |
+| Storm or distant tornado | A low storm motif, with a 1.8-second transition |
 
-Capture/completion take priority over threat, and threat takes priority over location and time. A distant investigation does not trigger suspicion music, and crossing the safe street restores the outdoor theme after the transition delay. Machinery music requires a nearby active mechanism. Below-ground location overrides the surface house bounds; above-ground indoor detection remains approximate. This is not a complete acoustic room system.
+Capture/completion take priority over threat, and threat takes priority over location and time. A distant investigation does not trigger suspicion music, and crossing the safe street restores the outdoor theme after the transition delay. Machinery music requires a nearby active mechanism. Underground exploration, active machinery and indoor disabled power take priority over weather. House/service-room volumes and overhead cover distinguish indoor and outdoor listening; this is not a complete acoustic room system.
 
-Each of the thirteen themes has two 24-second stereo arrangements. Long stays automatically crossfade to the alternate arrangement before the current one ends. The shared 80 BPM pace and related pitch palette keep transitions coherent; chase uses faster subdivisions. These are short synthesized arrangements, not final mastered recordings.
+Each of the sixteen themes has two 24-second stereo arrangements. Long stays automatically crossfade to the alternate arrangement before the current one ends. The shared 80 BPM pace and related pitch palette keep transitions coherent; chase uses faster subdivisions. These are short synthesized arrangements, not final mastered recordings.
 
 ## Transitions and controls
 
 Normal situation changes must remain stable for 1.1 seconds, with at least 3.5 seconds on the current arrangement, to avoid switching repeatedly at a doorway. Exploration crossfades take 2.6 seconds; suspicion/search take 1.3 seconds. Chase enters with a 0.45-second fade and capture/completion with 0.85 seconds. If danger arrives during another transition, that transition finishes within 0.12 seconds before the danger fade starts. At most two music players exist at once.
 
-Alert, capture, completion, pickup and reading cues briefly lower the score so their feedback remains clear. Pause freezes the music transport and sinks. Retry removes the old decks and begins the new attempt's score. Music mute persists across retries.
+Alert, capture, completion, pickup and reading cues briefly lower the score so their feedback remains clear. Glass breaks and stronger thunder also duck it; thunder uses the weather category while its ducking affects only score gain. Pause and scenes freeze the music transport and sinks. Retry removes the old decks and begins the new attempt's score. Music mute persists across retries within the running process; it is not a saved preference.
 
 - Music starts enabled. Press **M** to mute/restore only the music; the HUD confirms the choice in English.
 - `--music-volume 0.7` sets music gain; this is the default.
@@ -40,4 +43,10 @@ For example:
 ./app/target/debug/hello-neighbor --music-volume 0.5 --ambience-volume 0.8 --effects-volume 1
 ```
 
-There is no full audio settings menu yet. Playback and PCM checks establish functional behavior, not subjective listening quality; listening balance still needs play sessions.
+Home and pause Settings expose independent music, ambience and effects volumes,
+which persist with preferences. Playback and PCM checks establish functional
+behavior, not subjective listening quality; listening balance still needs play
+sessions. Weather loops and thunder use ambience volume; glass, equipment,
+movement and placement feedback use effects volume. See
+[POLISH_CHECKS.md](POLISH_CHECKS.md) for the dated verification record; source
+tests and generated PCM do not establish a listening or performance pass.

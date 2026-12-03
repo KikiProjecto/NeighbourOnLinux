@@ -1,0 +1,548 @@
+{
+  "captured_on": "2026-12-03",
+  "platform": "Windows x86_64, GNU Rust host",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "renderer": {
+    "gpu": "Intel(R) UHD Graphics",
+    "backend": "Vulkan",
+    "driver": "101.7040"
+  },
+  "profile": "Cargo dev; project opt-level=1; dependency opt-level=2; debug=0",
+  "git_head": "5332813b04fa54c3f8c1f1a035e138accbc19dc0",
+  "source_state": "Implementation changes were uncommitted at capture time; source_commit identifies their subsequent commit.",
+  "source_fingerprint_sha256": "dd36fcedb1878301beb324481e07d5de72bfa2bbe59c18be6a886be075fda2db",
+  "source_fingerprint_recipe": "Sort relative POSIX paths of app/src/**/*.rs, app/assets/**/* files, app/Cargo.toml and app/Cargo.lock; hash each UTF-8 path, NUL, raw file bytes, NUL in order.",
+  "source_input_count": 38,
+  "binary_sha256": "d769562a8478d34c5d614ec1859a80b8c5bb266e67e100282afa39a050b6a75f",
+  "verification": {
+    "format_check": "pass",
+    "clippy_all_targets_warnings_denied": "pass",
+    "locked_dev_build": "pass",
+    "tests_passed": 258,
+    "tests_failed": 0,
+    "test_runtime_seconds": 7.05,
+    "self_test": {
+      "pieces": 4960,
+      "colliders": 974,
+      "rooms": 43,
+      "status": "pass"
+    },
+    "quiet_smoke_frames": {
+      "normal": 120,
+      "low": 120
+    },
+    "capture_exit_codes": "all zero"
+  },
+  "notes": [
+    "Arguments record the published relative output paths; captures were first written to an ignored staging directory and copied without image edits.",
+    "All screenshots use quiet mode and do not initialize an audio device or read/write player saves/preferences.",
+    "The simulation clock and explicit weather can advance during render warmup; particle poses and precise hour may vary.",
+    "Equipment inspection currently hides hand/tool meshes despite staged ownership and switches; its PNG demonstrates storage only.",
+    "Front-glazing inspection does not demonstrate a glass strike.",
+    "No current manual full playthrough, subjective listening, performance replay or Linux/Flatpak validation is inferred."
+  ],
+  "captures": [
+    {
+      "file": "menu.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--menu-preview",
+        "--screenshot",
+        "docs/screenshots/menu.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "40c310cdfca2105fa26efc4faace26924627989845d37eab74a9ce4994a87b14"
+    },
+    {
+      "file": "gameplay.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--time",
+        "16.5",
+        "--screenshot",
+        "docs/screenshots/gameplay.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "e2ab82cbb33167716e6935c3e21faed09abe362eb43e6e31f0aa44521c6dba48"
+    },
+    {
+      "file": "morning.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--overview",
+        "--time",
+        "9",
+        "--screenshot",
+        "docs/screenshots/morning.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "98f26ba647868488edb8d3b25460736e3abd47a8bc1cc41aed33ec0a9f3cbb04"
+    },
+    {
+      "file": "afternoon.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--overview",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/afternoon.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "da922569bc8e4654c0d15ed0769101e5e6cf3e136982a21e36bbe5b477122155"
+    },
+    {
+      "file": "evening.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--overview",
+        "--time",
+        "18",
+        "--screenshot",
+        "docs/screenshots/evening.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "452ed9263f8e7d0066ccfb27cc181b9ea48efc4356ee5183f690c17404318e83"
+    },
+    {
+      "file": "night.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--overview",
+        "--time",
+        "0",
+        "--screenshot",
+        "docs/screenshots/night.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "8f6636900e33e6aa7d15a61c2f3c8d1a1b5006bffa6d9bc5baa8ae855ce3a25e"
+    },
+    {
+      "file": "workshop.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "workshop",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/workshop.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "9f162e165cf392e4ea90122aaa77f6d4e9b2b77c5fc272737c76e3f558f23f0d"
+    },
+    {
+      "file": "archive.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "archive",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/archive.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "0143ea5f1362b183e521ace077a4c3dc6762ee04a8cedccdba8db8a81493d699"
+    },
+    {
+      "file": "tower.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "tower",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/tower.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "e53ce575d8e61a59dbc74b396174eea7e4d185989e247c177ee2820d4293dab5"
+    },
+    {
+      "file": "neighbor.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "neighbor",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/neighbor.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "3a1e5d58313ae643f78692c1ba8cbbde155668df93d2778914ab7e618462145c"
+    },
+    {
+      "file": "kitchen-active.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "kitchen",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/kitchen-active.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "3fdd1d171723572151ce082a3e1e0c78cf8dbe8916be56a909fb3df00e4b8672"
+    },
+    {
+      "file": "living-room-active.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "living-room",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/living-room-active.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "6bd31f2e0c18f3cff5e295bd2e918d88027ffc6085c5188c6bb99a8eff5e40a0"
+    },
+    {
+      "file": "bathroom-active.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "bathroom",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/bathroom-active.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "9855e48f044f63793c017b46b3b47b39039ebbe2371a0a44c99f304dc82ed94d"
+    },
+    {
+      "file": "gallery-active.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "gallery",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/gallery-active.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "80ddd1720d2ff85f38ff3cc403781bafba49c9777612be2bbabe667b42446211"
+    },
+    {
+      "file": "service-garden.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "service-garden",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/service-garden.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "4e204b1a75d2b96267e6a8c3ada494462d67b5e6a756cb3b48762d7f97d235bc"
+    },
+    {
+      "file": "garage.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "garage",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/garage.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "7f48067df5e1f1bf780af2ba88838cd61b3cb1afe9cab0bab4f04ba32477f2f4"
+    },
+    {
+      "file": "courtyard.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "courtyard",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/courtyard.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "46b7a89c9d7891b4ff21f96e147a15036e3ecc37f4a4c6d64b7321f290eaa794"
+    },
+    {
+      "file": "equipment.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "equipment",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/equipment.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "f90f2f48bfdec2d3d786981525f515e5f23bcbf5e7a8d2d385a51b43735da405"
+    },
+    {
+      "file": "glass.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "glass",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/glass.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "dac5aa260937ccfe5cc8f2f0a71936119faba2669677d723111eca68db6e2922"
+    },
+    {
+      "file": "weather.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "weather",
+        "--weather",
+        "tornado",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/weather.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "2b050203b616f8088b905194ab24be585beae70e7328b06f4dd2ff1c95cb9e1f"
+    },
+    {
+      "file": "rain.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--overview",
+        "--weather",
+        "rain",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/rain.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "e07549b2476a97e6e956df1aee881b17480374ef6290d14302ea9fd6dd17d5d8"
+    },
+    {
+      "file": "basement.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "basement",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/basement.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "b333c9cee4c323d2ea983ca72a0c98621a9efbe5ce6ea67608679d67b5d2df57"
+    },
+    {
+      "file": "basement-lab.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "basement-lab",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/basement-lab.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "c4ea9e1274a16b595dcf6f7579ba733b79904fbaea5a5e3e3fa13b04faeb13e2"
+    },
+    {
+      "file": "basement-vault.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "basement-vault",
+        "--showcase",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/basement-vault.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "46fe39ca2dd8522273525e2f7b6f47ae8e1f6fc84a160cf1a2f914a31c45a320"
+    },
+    {
+      "file": "controls-and-map.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "normal",
+      "arguments": [
+        "--view",
+        "basement",
+        "--showcase",
+        "--controls",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/controls-and-map.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "983ca70975b50f02907a808fa68bf8ba7093a1b7d964eb0a3208274f46ffd89a"
+    },
+    {
+      "file": "low-graphics.png",
+      "resolution": [
+        1280,
+        720
+      ],
+      "preset": "low",
+      "arguments": [
+        "--overview",
+        "--weather",
+        "storm",
+        "--low-graphics",
+        "--time",
+        "14",
+        "--screenshot",
+        "docs/screenshots/low-graphics.png",
+        "--quiet"
+      ],
+      "exit_code": 0,
+      "sha256": "c94cbbe169a96fcd8bf926320f32854b77b9f200dbe8b25a49e62df0ee236127"
+    }
+  ],
+  "source_commit": "0999233fc91889e792d63097bcefbb1903542b81"
+}

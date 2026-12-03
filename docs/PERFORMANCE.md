@@ -1,4 +1,14 @@
-# Native encounter performance — November 21, 2026
+# Performance and package evidence
+
+## Current candidate — December 3, 2026
+
+The expanded game passes **258 tests**, formatting, warnings-denied Clippy, a locked native build and self-test on Windows GNU. Normal and low presets each passed a 120-frame quiet windowed smoke check on Intel UHD Graphics/Vulkan (driver 101.7040). The refreshed [26-image gallery](screenshots/README.md) includes a low-preset storm comparison. See [POLISH_CHECKS.md](POLISH_CHECKS.md) for commands, limits and candidate identity.
+
+These checks establish build/startup/render behavior. No new encounter performance replay, audio-enabled benchmark, clean Linux run or Flatpak package was produced for this candidate. The sculpted meshes, painted PBR/normal maps, contact shadows, optional SSAO, wet materials, weather/glass and expanded soundscape change the workload; the older timings and bundle size below must not be applied to this source.
+
+For the next measurement, use the existing replay with representative normal/low and clear/storm runs, record hardware/driver, build profile, audio mode and desktop load, and retain at least two runs per setting with p50/p95/p99/max and sample counts. Low screenshots remain 1280×720; a low window/profile run uses 960×540. Keep measured results separate from the provisional targets in the [roadmap](DEVELOPMENT_ROADMAP.md).
+
+## Historical native encounter performance — November 21, 2026
 
 The encounter work fixes specific failure modes and reduces presentation cost. It does not establish a guaranteed frame rate on all machines.
 

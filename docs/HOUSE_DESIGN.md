@@ -23,7 +23,7 @@ Every important landmark must answer one small question while opening another. K
 - A huge windmill, a water tank, mismatched gables, exposed drainage, aerials and a narrow tower break the skyline at different heights.
 - The highest functional space is the tower’s **listening and dynamo gallery**, linked mechanically to the windmill and electrically to the generator below.
 
-The current blockout uses shared primitive meshes/materials. Most doors and interactable props are separate entities. Shared procedural surface maps now add wood grain, roof courses and cloth weave. Sculpted walls, authored textures, structural wear, roof shapes and bespoke models remain future art passes; primitive detail is not a claim of final visual fidelity.
+The current procedural scene uses a shared sculpted-mesh cache, painted environmental PBR maps, retained character fabrics, contact lighting and exposed-surface wetness. Doors and interactable props retain separate animation hierarchies, and render shaping preserves the authored collision/navigation blockout. These foundations are integrated; bespoke hero shapes, consistent surface scale and final motion/lighting quality remain art work. See the [current screenshots](screenshots/README.md), [visual quality plan](research/VISUAL_QUALITY_PLAN.md) and [verification record](POLISH_CHECKS.md).
 
 ## House register
 

@@ -1,0 +1,49 @@
+# Project plan: an original stealth sandbox
+
+**Updated December 3, 2026.** Develop one replayable neighborhood mystery across the existing house, service grounds and maintenance labyrinth. The proposed **25–40 minute** duration is a design target awaiting playtesting. Strengthen scouting, distractions, machinery, route choices and recovery within these spaces before expanding the map or tool list.
+
+Keep the original procedural identity, original assets, non-monospace Fira Sans with its OFL notice, minimal gameplay HUD and persistent checkpoints. Retail Act 3, Alpha 4 and Finale remain distinct references; this plan does not authorize copying their maps, assets or challenge choreography.
+
+## Current delivery and evidence
+
+The source already contains the six-level house/key/power progression and underground escape, service grounds/garage routes, household and movable-object interactions, umbrella/lighter, breakable glazing, weather/shelter/audio, articulated Neighbor and first-person hands, four skippable scenes, menus/settings and the optional ventilation record. `main.rs` registers the sculpt, material/finish, weather, glass, equipment, scene and save systems together. Their feature boundaries are listed in the [development roadmap](DEVELOPMENT_ROADMAP.md).
+
+The visual foundation includes a bounded sculpted-mesh cache, 128×128 painted PBR maps, tangents, contact shadows, capability-guarded SSAO, practical lights and exposed-surface wetness. The delivery target remains shaped domestic silhouettes, consistent surface scale, grounded lighting and readable motion across the existing game. Fresh captures, subjective review and measured cost still need acceptance; the [visual quality plan](research/VISUAL_QUALITY_PLAN.md) supplies provisional review gates.
+
+**December 3 verification:** all **258 unit/ECS tests passed in 7.05 seconds**, including the final tower navigation correction. Formatting, warnings-denied Clippy, locked build, self-test, 26 native captures and normal/low 120-frame quiet smoke checks also pass on Windows, Intel UHD/Vulkan. The README now uses the refreshed GIF and screenshot grid, with [gallery/manifest provenance](screenshots/README.md). Equipment inspection visibility, some diagnostic object input and full action/playthrough acceptance remain open. [November 21 Linux/Flatpak evidence](PERFORMANCE.md) describes an earlier candidate. Keep build, render, playthrough, listening, performance and package results separate in the [verification record](DEVELOPMENT_ROADMAP.md#verification-record).
+
+## Contracts to preserve
+
+| Contract | Implementation and planning consequence |
+| --- | --- |
+| Progression | Blue key → archive/green key → greenhouse/red key → tower/windmill → generator → freezer keycard; crowbar/card open the basement, then three circuits and the service key enable escape. Preserve a reachable required route and recoverable failure. |
+| Input and presentation | Ordered E stages consume one use press. Home/settings/pause/scenes own input at their boundaries. Diagnostics gate movement/look/menu input and bypass player data, while some object handlers still accept interaction keys. Preserve contextual prompts, hidden empty storage, optional H help and Fira Sans readability. |
+| Physical and sensory rules | The bounded AABB controller owns movement; clearance-filtered graph links constrain the Neighbor. Intact glazing transmits sight while blocking movement/reach and attenuating sound. Weather masks hearing without revealing the player. Preserve these distinctions when refining visuals or routes. |
+| Checkpoint persistence | Version 1 saves progression, safe position, owned tools/switches, fixture commands, glass, weather and clock. Separate preferences retain audio/look/comfort settings. Loose props return home, the Neighbor resets and transient effects clear; saves suppress scene replay. Keep this documented behavior until a new snapshot contract is implemented. |
+| Content identity | Fixture/window save IDs currently use authored piece indices. Geometry insertion/reordering can invalidate saves or restore state onto another valid piece. Introduce authored IDs and explicit compatibility handling before major map edits. |
+| Optional content | The ventilation pressure puzzle and record never gate escape. A larger Bellows room is proposed content with separate clue, return, failure and save requirements. |
+| Asset and version provenance | Use original/commissioned art, animation and sound; ship attribution. Keep [Act 3](research/ACT3_REFERENCE.md), [Alpha 4](research/ALPHA4_REFERENCE.md) and [Finale](research/FINALE_FEAR_ROOMS.md) observations build-labelled and community claims tentative. |
+
+## Dependency-ordered work
+
+Each phase closes with recorded evidence on an identifiable candidate. Accessibility and performance constrain every phase.
+
+| Priority / dependencies | Work | Acceptance |
+| --- | --- | --- |
+| **0 — Current delivery acceptance** | Automated checks, normal/low smoke and the refreshed README/GIF/26-image gallery are delivered. Correct equipment inspection visibility and complete diagnostic object-input isolation. | Retain the [identified candidate and evidence](POLISH_CHECKS.md). Review umbrella/lighter and glass actions, ordinary Home/New Game/pause/settings, scene skip/retry, checkpoint restart and one full escape. Staged PNGs and tests do not substitute for those action/playthrough checks. |
+| **1 — Stable content and interaction contracts; after 0** | Add authored fixture/window IDs, a compatibility policy and incremental target/action/gate metadata. Retain existing E arbitration, optical/physical rules and tested navigation fixes. | Harmless content reorder preserves saved identity or is rejected explicitly before mutation. Duplicate/unknown IDs and malformed data are rejected. One press commits one action; gates select legal detours with full-body clearance. |
+| **2 — Visual pilot and sensory/accessibility review; after 0, alongside 1** | Accept porch/kitchen/bathroom shape, material and light quality; refine cue priority, shelter/hearing and hand/fixture contact. Add sound alternatives, remapping, hold/toggle modes and UI scale; retain reduced motion. | Matched clear/rain/night captures and walking/action review on both presets; resource/frame cost recorded. Focus and clues remain readable without depending only on color or sound. Controls do not leak across menus/scenes/load. Numeric visual budgets remain targets until measured. |
+| **3 — Choices and discoverability; after 1–2** | Make garden, garage/roof and front glazing useful quiet/elevated/noisy approaches to existing destinations. Apply the accepted visual kit across existing spaces. | Demonstrate alternative approaches, retreat and recovery with the real controller and Neighbor. Preserve required locks; test graph reachability and optional-edge removal. First-time play identifies confusing clues, dead ends and drops. |
+| **4 — Fuller world persistence; after 1 and route stabilization** | Define a versioned snapshot for supported loose-object poses, fixture commands, breakage, equipment, weather and pursuer state; keep checkpoint fallback. | Save/relaunch/load a moved object, running fixture, broken pane and supported hunt state without overlap, duplicate audio or scene replay. Explicitly migrate/reject earlier formats and document transient exceptions. This is additional scope beyond the delivered v1 checkpoint. |
+| **5 — One original optional challenge; after 2–4** | Extend the maintenance route with a Bellows airflow/relay/fan challenge, original record and return hatch using existing rules. | Clear clues, an untimed option, safe failure and egress. Ignoring/failing/completing the room preserves core escape; retry/load grants the record once. The existing shallow ventilation niche remains distinct from this expansion. |
+| **6 — Performance and distributable release; after selected content passes** | Profile the complete scenario, improve measured hotspots and package clean Windows and Linux/Flatpak builds. | Comparable warm runs per preset report hardware/settings, p50/p95/p99/outliers and resource/voice/effect counts, including storm/glass/fixtures. Clean install validates audio, fonts/notices, save paths, offline assets and packaged escape/restart. |
+
+The baseline can be assessed independently of the proposed fuller snapshot and Bellows expansion. Do not delay truthful current documentation or describe those proposals as delivered. Rideable transport, a general lift, broader rigid-body physics, a full player body, additional districts and commercial fear-room/Finale reconstruction remain deferred.
+
+## Release decision
+
+A new player should understand a distraction, choose an approach, recover from pursuit, save/relaunch with the documented checkpoint behavior, ignore optional content and finish the escape. Accepted shape/material/shadow quality must hold during normal movement and interaction, with a readable sparse HUD and accessible critical clues.
+
+Proposed performance goals are **60 FPS at 1280×720** and **30 FPS at the 960×540 low preset** on declared reference hardware. These are targets, not measurements or guarantees. Report distributions and unexplained warm stalls; check bounded weather/fixture/effect/audio workloads and the cost of prepasses, shadows and material variants.
+
+Release evidence must identify the source candidate, platforms/toolchains, executed checks, fresh screenshots, remaining limits and package/runtime dependency sizes separately. Validate saves/preferences in the installed Flatpak data directory and clean Windows launch, include original-asset/font notices, and publish only results actually established. Research and art notes inform implementation; the dated roadmap verification record governs current status.

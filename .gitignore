@@ -48,6 +48,7 @@ credentials*
 CLAUDE.md
 STATE.md
 ROADMAP.md
+!/ROADMAP.md
 
 # Generated dependency sources/config for offline Flatpak builds
 /.flatpak-vendor/
