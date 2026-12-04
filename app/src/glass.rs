@@ -95,7 +95,11 @@ impl GlassState {
                 })
             })
             .collect();
-        Self { panes, ..default() }
+        Self {
+            panes,
+            effects: Vec::with_capacity(MAX_SHARDS / SHARDS_PER_BREAK),
+            ..default()
+        }
     }
 
     pub fn snapshot(&self) -> GlassSnapshot {
@@ -163,7 +167,7 @@ impl GlassState {
         if self.effects.len() < MAX_SHARDS / SHARDS_PER_BREAK {
             self.effects.push(BreakEffect {
                 position: (pane.bounds.min + pane.bounds.max) * 0.5,
-                impulse: impulse.clamp_length_max(20.),
+                impulse: bounded_impulse(impulse),
                 serial: self.serial,
             });
         }
@@ -186,6 +190,10 @@ impl GlassState {
             || !half.is_finite()
             || half.min_element() < 0.
             || !velocity.is_finite()
+            || from.abs().max_element() > 100_000.
+            || to.abs().max_element() > 100_000.
+            || half.max_element() > 100_000.
+            || velocity.abs().max_element() > 100_000.
             || velocity.z.abs() < BREAK_SPEED
             || kind.mass() * velocity.z.powi(2) * 0.5 < 4.
         {
@@ -196,14 +204,14 @@ impl GlassState {
             .iter()
             .filter(|pane| !self.is_broken(pane.id))
             .filter_map(|pane| {
-                segment_hit(from, to, &expanded(pane.bounds, half)).map(|hit| (hit, *pane))
+                sweep_hit(kind, from, to, pane.bounds, half).map(|hit| (hit, *pane))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         if solids
             .iter()
             .filter(|solid| **solid != pane.bounds)
             .any(|solid| {
-                segment_hit(from, to, &expanded(*solid, half))
+                sweep_hit(kind, from, to, *solid, half)
                     .is_some_and(|wall| wall + 0.0001 < hit)
             })
         {
@@ -255,11 +263,80 @@ impl GlassState {
     }
 }
 
+fn bounded_impulse(impulse: Vec3) -> Vec3 {
+    let scale = impulse.abs().max_element();
+    if !scale.is_finite() || scale == 0. {
+        return Vec3::ZERO;
+    }
+    let normalized = impulse / scale;
+    let maximum_scale = 20. / normalized.length();
+    if scale > maximum_scale {
+        normalized * maximum_scale
+    } else {
+        impulse
+    }
+}
+
 fn expanded(bounds: Aabb, half: Vec3) -> Aabb {
     Aabb {
         min: bounds.min - half,
         max: bounds.max + half,
     }
+}
+
+fn sweep_hit(kind: ItemKind, from: Vec3, to: Vec3, bounds: Aabb, half: Vec3) -> Option<f32> {
+    if kind == ItemKind::Ball {
+        swept_sphere_hit(from, to, bounds, kind.size().x * 0.5)
+    } else {
+        segment_hit(from, to, &expanded(bounds, half))
+    }
+}
+
+/// Conservative broadphase followed by a rounded-box distance test. This
+/// matches the ball's spherical collider at window corners instead of treating
+/// it as the larger enclosing cube used by other carried props.
+fn swept_sphere_hit(from: Vec3, to: Vec3, bounds: Aabb, radius: f32) -> Option<f32> {
+    if !from.is_finite() || !to.is_finite() || !radius.is_finite() || radius < 0. {
+        return None;
+    }
+    let broadphase = expanded(bounds, Vec3::splat(radius));
+    segment_hit(from, to, &broadphase)?;
+    let distance_squared = |t: f32| {
+        let position = from.lerp(to, t);
+        position.distance_squared(position.clamp(bounds.min, bounds.max))
+    };
+    let radius_squared = radius * radius;
+    if distance_squared(0.) <= radius_squared {
+        return Some(0.);
+    }
+
+    // Distance to an AABB along a segment is convex. Ternary search finds its
+    // closest point; bisection then returns the first sphere contact on entry.
+    let (mut left, mut right) = (0., 1.);
+    for _ in 0..32 {
+        let a = left + (right - left) / 3.;
+        let b = right - (right - left) / 3.;
+        if distance_squared(a) <= distance_squared(b) {
+            right = b;
+        } else {
+            left = a;
+        }
+    }
+    let closest = (left + right) * 0.5;
+    let tolerance = radius_squared * 1e-5 + 1e-7;
+    if distance_squared(closest) > radius_squared + tolerance {
+        return None;
+    }
+    let (mut outside, mut inside) = (0., closest);
+    for _ in 0..24 {
+        let middle = (outside + inside) * 0.5;
+        if distance_squared(middle) <= radius_squared + tolerance {
+            inside = middle;
+        } else {
+            outside = middle;
+        }
+    }
+    Some(inside)
 }
 
 /// Use after the ordinary static rebuild when validating/loading a checkpoint.
@@ -283,6 +360,7 @@ struct Shard {
     velocity: Vec3,
     spin: Vec3,
     floor: f32,
+    settled: bool,
 }
 
 fn setup(
@@ -332,6 +410,7 @@ fn setup(
                 velocity: Vec3::ZERO,
                 spin: Vec3::ZERO,
                 floor: 0.,
+                settled: false,
             },
             Mesh3d(shard_mesh.clone()),
             MeshMaterial3d(material.clone()),
@@ -381,7 +460,7 @@ fn crowbar(
         return;
     };
     if session.prompt.is_empty() {
-        session.prompt = "[B] Break window with crowbar".into();
+        session.prompt.push_str("[B] Break window with crowbar");
     }
     if keys.just_pressed(KeyCode::KeyB)
         && let Some(position) = glass.shatter(pane.id, player.forward() * 8.)
@@ -410,16 +489,24 @@ fn visuals(
     mut glass: ResMut<GlassState>,
     collision: Res<CollisionWorld>,
     mut panes: Query<(&PaneVisual, &mut Visibility), Without<Shard>>,
-    mut shards: Query<(&mut Shard, &mut Transform, &mut Visibility), Without<PaneVisual>>,
+    mut shards: Query<
+        (Entity, &mut Shard, &mut Transform, &mut Visibility),
+        Without<PaneVisual>,
+    >,
     mut epoch: Local<Option<(u32, u64)>>,
+    mut pane_revision: Local<Option<u64>>,
+    mut shard_candidates: Local<Vec<(Entity, f32)>>,
 ) {
     glass.synchronize_attempt(session.attempts);
-    for (pane, mut visibility) in &mut panes {
-        *visibility = if glass.is_broken(pane.0) {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
+    if *pane_revision != Some(glass.revision) {
+        for (pane, mut visibility) in &mut panes {
+            visibility.set_if_neq(if glass.is_broken(pane.0) {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
+        }
+        *pane_revision = Some(glass.revision);
     }
     let active = !session.paused && !session.in_scene && session.outcome == Outcome::Exploring;
     let dt = if active {
@@ -430,53 +517,54 @@ fn visuals(
     let current_epoch = (session.attempts, glass.reset_revision);
     let reset = *epoch != Some(current_epoch);
     *epoch = Some(current_epoch);
-    for (mut shard, mut transform, mut visibility) in &mut shards {
+    for (_, mut shard, mut transform, mut visibility) in &mut shards {
         if reset {
             shard.remaining = 0.;
             shard.velocity = Vec3::ZERO;
+            shard.spin = Vec3::ZERO;
+            shard.settled = false;
         }
         if shard.remaining > 0. && dt > 0. {
             shard.remaining -= dt;
-            shard.velocity.y -= 16. * dt;
-            transform.translation += shard.velocity * dt;
-            if transform.translation.y <= shard.floor {
-                transform.translation.y = shard.floor;
-                shard.velocity = Vec3::ZERO;
-                shard.spin = Vec3::ZERO;
+            if !shard.settled {
+                shard.velocity.y -= 16. * dt;
+                transform.translation += shard.velocity * dt;
+                if transform.translation.y <= shard.floor {
+                    transform.translation.y = shard.floor;
+                    shard.velocity = Vec3::ZERO;
+                    shard.spin = Vec3::ZERO;
+                    shard.settled = true;
+                }
+                transform.rotation *= Quat::from_scaled_axis(shard.spin * dt);
             }
-            transform.rotation *= Quat::from_scaled_axis(shard.spin * dt);
         }
         if shard.remaining <= 0. {
-            *visibility = Visibility::Hidden;
+            visibility.set_if_neq(Visibility::Hidden);
         }
     }
     if !active {
         return;
     }
-    let effects = std::mem::take(&mut glass.effects);
-    for effect in effects {
+    for effect in glass.effects.drain(..) {
         let floor = shard_floor(
             effect.position + effect.impulse.normalize_or_zero() * 0.6,
             &collision.solids,
         );
-        // Reuse hidden slots, then the oldest live fragments when the pool is full.
-        for index in 0..SHARDS_PER_BREAK {
-            let mut selected = None;
-            let mut oldest = f32::INFINITY;
-            for (entity_index, (shard, _, _)) in shards.iter().enumerate() {
-                if shard.remaining <= 0. {
-                    selected = Some(entity_index);
-                    break;
-                }
-                if shard.remaining < oldest {
-                    oldest = shard.remaining;
-                    selected = Some(entity_index);
-                }
-            }
-            let Some(slot) = selected else {
-                break;
-            };
-            if let Some((mut shard, mut transform, mut visibility)) = shards.iter_mut().nth(slot) {
+        shard_candidates.clear();
+        if shard_candidates.capacity() < MAX_SHARDS {
+            shard_candidates.reserve(MAX_SHARDS);
+        }
+        shard_candidates.extend(shards.iter().map(|(entity, shard, _, _)| (*entity, shard.remaining)));
+        shard_candidates.sort_unstable_by(|a, b| {
+            let a_hidden = a.1 <= 0.;
+            let b_hidden = b.1 <= 0.;
+            b_hidden
+                .cmp(&a_hidden)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.0.index().cmp(&b.0.index()))
+        });
+        for (index, (entity, _)) in shard_candidates.iter().take(SHARDS_PER_BREAK).enumerate() {
+            if let Ok((_, mut shard, mut transform, mut visibility)) = shards.get_mut(*entity) {
                 let phase = index as f32 * 2.39996 + effect.serial as f32 * 0.37;
                 shard.remaining = SHARD_SECONDS;
                 shard.velocity = Vec3::new(
@@ -486,6 +574,7 @@ fn visuals(
                 ) + effect.impulse * 0.16;
                 shard.spin = Vec3::new(phase.cos() * 4., phase.sin() * 3., 2.);
                 shard.floor = floor;
+                shard.settled = false;
                 *transform = Transform::from_translation(
                     effect.position + Vec3::new(phase.sin() * 0.55, phase.cos() * 0.65, 0.),
                 )

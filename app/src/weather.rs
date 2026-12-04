@@ -469,6 +469,7 @@ struct RainColumn {
     point: Vec3,
     bottom: f32,
     top: f32,
+    phase: f32,
     valid: bool,
 }
 
@@ -478,6 +479,17 @@ struct RainColumn {
 struct RoofSurface {
     inverse: Mat4,
     bounds: Aabb,
+    cell_x: i32,
+    cell_z: i32,
+    global: bool,
+}
+
+const ROOF_CELL_SIZE: f32 = 16.;
+const ROOF_QUERY_RADIUS: i32 = 3;
+const MAX_INDEXED_ROOF_EXTENT: f32 = 64.;
+
+fn roof_cell(value: f32) -> i32 {
+    (finite(value, 0.) / ROOF_CELL_SIZE).floor() as i32
 }
 
 impl RoofSurface {
@@ -496,6 +508,9 @@ impl RoofSurface {
         Self {
             inverse: transform.to_matrix().inverse(),
             bounds: Aabb { min, max },
+            cell_x: roof_cell(transform.translation.x),
+            cell_z: roof_cell(transform.translation.z),
+            global: false,
         }
     }
 }
@@ -524,7 +539,7 @@ pub struct WeatherShelter {
 impl WeatherShelter {
     pub fn from_plan(plan: &HousePlan) -> Self {
         Self {
-            roofs: roof_surfaces(plan),
+            roofs: index_roofs(roof_surfaces(plan)),
         }
     }
 
@@ -532,7 +547,7 @@ impl WeatherShelter {
     /// a mesh centre inside its own collider would classify that mesh as covered.
     pub fn is_sheltered(&self, position: Vec3, solids: &[Aabb]) -> bool {
         sheltered_at(position, solids)
-            || roof_support(
+            || indexed_roof_support(
                 position,
                 position.y.max(80.) + 40.,
                 position.y + 0.03,
@@ -554,12 +569,105 @@ impl WeatherShelter {
         }
         [
             sky_support(position, sky, bottom, solids),
-            roof_support(position, sky, bottom, &self.roofs),
+            indexed_roof_support(position, sky, bottom, &self.roofs),
         ]
         .into_iter()
         .flatten()
         .max_by(f32::total_cmp)
     }
+}
+
+/// Store each ordinary roof once in a coarse XZ center grid. Large roofs use a
+/// global candidate set. Queries inspect a bounded neighborhood, then keep the
+/// exact AABB and inverse-transform tests, so rotated-roof shelter is preserved.
+fn index_roofs(roofs: Vec<RoofSurface>) -> Vec<RoofSurface> {
+    let mut roofs = roofs;
+    for roof in &mut roofs {
+        roof.global = (roof.bounds.max.x - roof.bounds.min.x)
+            .max(roof.bounds.max.z - roof.bounds.min.z)
+            > MAX_INDEXED_ROOF_EXTENT;
+    }
+    roofs.sort_unstable_by_key(|roof| (!roof.global, roof.cell_x, roof.cell_z));
+    roofs
+}
+
+fn indexed_roof_support(
+    point: Vec3,
+    sky: f32,
+    bottom: f32,
+    roofs: &[RoofSurface],
+) -> Option<f32> {
+    if !point.is_finite() {
+        return None;
+    }
+    let global_end = roofs.partition_point(|roof| roof.global);
+    let key_x = roof_cell(point.x);
+    let key_z = roof_cell(point.z);
+    let local = &roofs[global_end..];
+    let min_x = key_x.saturating_sub(ROOF_QUERY_RADIUS);
+    let max_x = key_x.saturating_add(ROOF_QUERY_RADIUS);
+    let min_z = key_z.saturating_sub(ROOF_QUERY_RADIUS);
+    let max_z = key_z.saturating_add(ROOF_QUERY_RADIUS);
+    let candidates = (min_x..=max_x).flat_map(|cell_x| {
+        let lower = (cell_x, min_z);
+        let upper = (cell_x, max_z);
+        let start = local.partition_point(|roof| (roof.cell_x, roof.cell_z) < lower);
+        let end = local.partition_point(|roof| (roof.cell_x, roof.cell_z) <= upper);
+        local[start..end].iter()
+    });
+    roof_support_candidates(
+        point,
+        sky,
+        bottom,
+        roofs[..global_end].iter().chain(candidates),
+    )
+}
+
+fn roof_support_candidates<'a>(
+    point: Vec3,
+    sky: f32,
+    bottom: f32,
+    roofs: impl Iterator<Item = &'a RoofSurface>,
+) -> Option<f32> {
+    if !point.is_finite() || !sky.is_finite() || !bottom.is_finite() || sky < bottom {
+        return None;
+    }
+    let unit_box = Aabb::from_center(Vec3::ZERO, Vec3::ONE);
+    let mut highest: Option<f32> = None;
+    for roof in roofs {
+        if point.x < roof.bounds.min.x - 0.25
+            || point.x > roof.bounds.max.x + 0.25
+            || point.z < roof.bounds.min.z - 0.25
+            || point.z > roof.bounds.max.z + 0.25
+            || roof.bounds.max.y < bottom
+            || roof.bounds.min.y > sky
+        {
+            continue;
+        }
+        for offset in [
+            Vec3::ZERO,
+            Vec3::X * 0.25,
+            -Vec3::X * 0.25,
+            Vec3::Z * 0.25,
+            -Vec3::Z * 0.25,
+            Vec3::new(0.25, 0., 0.25),
+            Vec3::new(-0.25, 0., 0.25),
+            Vec3::new(0.25, 0., -0.25),
+            Vec3::new(-0.25, 0., -0.25),
+        ] {
+            let from = Vec3::new(point.x + offset.x, sky, point.z + offset.z);
+            let to = Vec3::new(from.x, bottom, from.z);
+            if let Some(t) = segment_hit(
+                roof.inverse.transform_point3(from),
+                roof.inverse.transform_point3(to),
+                &unit_box,
+            ) {
+                let height = sky + (bottom - sky) * t;
+                highest = Some(highest.map_or(height, |old| old.max(height)));
+            }
+        }
+    }
+    highest
 }
 
 #[derive(Resource)]
@@ -572,10 +680,14 @@ struct WeatherArt {
     splash_material: Handle<StandardMaterial>,
     dust_material: Handle<StandardMaterial>,
     columns: Vec<RainColumn>,
+    solid_candidates: Vec<Aabb>,
+    solid_scratch: Vec<Aabb>,
     origin: Vec3,
-    refreshed_at: f32,
+    refresh_age: f32,
     revision: u32,
-    sheltered: bool,
+    raining: bool,
+    motion_phase: f32,
+    motion_revision: u32,
 }
 
 fn flat_material(color: Color, alpha: bool) -> StandardMaterial {
@@ -643,6 +755,7 @@ fn setup_weather(
         .as_deref()
         .map_or_else(WeatherShelter::default, WeatherShelter::from_plan);
     let budget = Budget::new(options.low_graphics);
+    let solid_capacity = plan.as_deref().map_or(0, |plan| plan.colliders.len());
     let puff = meshes.add(Sphere::new(1.).mesh().uv(12, 7));
     let cube = meshes.add(Cuboid::default());
     let funnel = meshes.add(funnel_mesh());
@@ -740,10 +853,14 @@ fn setup_weather(
         splash_material,
         dust_material,
         columns: vec![RainColumn::default(); budget.columns],
+        solid_candidates: Vec::with_capacity(solid_capacity),
+        solid_scratch: Vec::with_capacity(solid_capacity),
         origin: Vec3::splat(f32::MAX),
-        refreshed_at: -1.,
+        refresh_age: 1.,
         revision: 0,
-        sheltered: false,
+        raining: false,
+        motion_phase: state.elapsed / WEATHER_CYCLE_SECONDS * TAU,
+        motion_revision: state.revision,
     });
 }
 
@@ -777,45 +894,9 @@ fn sheltered_at(eye: Vec3, solids: &[Aabb]) -> bool {
         )
 }
 
+#[cfg(test)]
 fn roof_support(point: Vec3, sky: f32, bottom: f32, roofs: &[RoofSurface]) -> Option<f32> {
-    let unit_box = Aabb::from_center(Vec3::ZERO, Vec3::ONE);
-    let mut highest: Option<f32> = None;
-    for roof in roofs {
-        if point.x < roof.bounds.min.x - 0.25
-            || point.x > roof.bounds.max.x + 0.25
-            || point.z < roof.bounds.min.z - 0.25
-            || point.z > roof.bounds.max.z + 0.25
-            || roof.bounds.max.y < bottom
-            || roof.bounds.min.y > sky
-        {
-            continue;
-        }
-        // A narrow footprint prevents the wind-leaning streak's upper end
-        // clipping an eave while its central vertical ray misses the edge.
-        for offset in [
-            Vec3::ZERO,
-            Vec3::X * 0.25,
-            -Vec3::X * 0.25,
-            Vec3::Z * 0.25,
-            -Vec3::Z * 0.25,
-            Vec3::new(0.25, 0., 0.25),
-            Vec3::new(-0.25, 0., 0.25),
-            Vec3::new(0.25, 0., -0.25),
-            Vec3::new(-0.25, 0., -0.25),
-        ] {
-            let from = Vec3::new(point.x + offset.x, sky, point.z + offset.z);
-            let to = Vec3::new(from.x, bottom, from.z);
-            if let Some(t) = segment_hit(
-                roof.inverse.transform_point3(from),
-                roof.inverse.transform_point3(to),
-                &unit_box,
-            ) {
-                let height = sky + (bottom - sky) * t;
-                highest = Some(highest.map_or(height, |old| old.max(height)));
-            }
-        }
-    }
-    highest
+    roof_support_candidates(point, sky, bottom, roofs.iter())
 }
 
 fn column_offset(index: usize) -> Vec3 {
@@ -830,29 +911,55 @@ fn refresh_rain(
     state: &WeatherState,
     solids: &[Aabb],
     shelter: &WeatherShelter,
+    dt: f32,
 ) {
-    let sheltered = shelter.is_sheltered(eye, solids);
-    let age = (state.elapsed - art.refreshed_at).rem_euclid(WEATHER_CYCLE_SECONDS);
-    if art.revision == state.revision
-        && art.origin.distance_squared(eye) < 0.16
-        && age < 0.12
-        && sheltered == art.sheltered
-    {
+    art.refresh_age = (art.refresh_age + finite(dt, 0.).clamp(0., 0.1)).min(1.);
+    if unit(state.rain) <= 0.01 {
+        if art.raining {
+            for column in &mut art.columns {
+                column.valid = false;
+            }
+            art.raining = false;
+        }
         return;
     }
+    let moved = art.origin.distance_squared(eye) >= 0.16;
+    let changed_weather = art.revision != state.revision;
+    // Collision snapshots are sampled at a bounded cadence. This avoids a
+    // full solid-list scan on every render frame while keeping moving doors
+    // and loose props visible to precipitation within 120 ms.
+    if art.raining && !moved && !changed_weather && art.refresh_age < 0.12 {
+        return;
+    }
+    let bottom = eye.y - 10.;
+    let sky = (eye.y.max(80.) + 40.).max((eye.y + 9.).max(100.));
+    let footprint = RAIN_RADIUS + 0.3;
+    art.solid_scratch.clear();
+    art.solid_scratch.extend(solids.iter().copied().filter(|solid| {
+        solid.max.x >= eye.x - footprint
+            && solid.min.x <= eye.x + footprint
+            && solid.max.z >= eye.z - footprint
+            && solid.min.z <= eye.z + footprint
+            && solid.max.y >= bottom
+            && solid.min.y <= sky
+    }));
+    std::mem::swap(&mut art.solid_candidates, &mut art.solid_scratch);
+    let nearby_solids = &art.solid_candidates;
+    let sheltered = shelter.is_sheltered(eye, nearby_solids);
     art.origin = eye;
-    art.refreshed_at = state.elapsed;
+    art.refresh_age = 0.;
     art.revision = state.revision;
-    art.sheltered = sheltered;
+    art.raining = true;
     for (index, column) in art.columns.iter_mut().enumerate() {
         let point = eye + column_offset(index);
         let top = eye.y + 9.;
         let lower = eye.y - 10.;
-        let support = shelter.support_height(point, top.max(100.), lower, solids);
+        let support = shelter.support_height(point, top.max(100.), lower, nearby_solids);
         *column = RainColumn {
             point,
             bottom: support.unwrap_or(lower) + 0.04,
             top,
+            phase: column.phase,
             valid: !sheltered && support.is_some_and(|height| height < top - 0.4),
         };
     }
@@ -860,6 +967,7 @@ fn refresh_rain(
 
 fn present_weather(
     lifecycle: WeatherLifecycle,
+    time: Res<Time>,
     state: Res<WeatherState>,
     environment: WeatherEnvironment,
     cameras: Query<&Transform, (With<GameCamera>, Without<WeatherPart>)>,
@@ -879,17 +987,38 @@ fn present_weather(
     if !eye.is_finite() {
         return;
     }
-    refresh_rain(&mut art, eye, &state, &collision.solids, &shelter);
+    refresh_rain(
+        &mut art,
+        eye,
+        &state,
+        &collision.solids,
+        &shelter,
+        time.delta_secs(),
+    );
+    let active = !session.paused && !session.in_scene && session.outcome == Outcome::Exploring;
+    let motion_rate = if options.reduced_motion { 0.12 } else { 1. };
+    if art.motion_revision != state.revision {
+        art.motion_revision = state.revision;
+        art.motion_phase = state.elapsed / WEATHER_CYCLE_SECONDS * TAU * motion_rate;
+    } else if active {
+        let dt = finite(time.delta_secs(), 0.).clamp(0., 0.1);
+        art.motion_phase = (art.motion_phase
+            + dt / WEATHER_CYCLE_SECONDS * TAU * motion_rate)
+            .rem_euclid(TAU);
+    }
+    if active && unit(state.rain) > 0.01 {
+        let dt = finite(time.delta_secs(), 0.).clamp(0., 0.1);
+        let speed = 11. + unit(state.rain) * 6.;
+        for column in art.columns.iter_mut().filter(|column| column.valid) {
+            let height = (column.top - column.bottom).max(0.4);
+            column.phase = (column.phase + dt * speed / height).fract();
+        }
+    }
     let daylight = ((clock.hour - 6.) / 24. * TAU).sin().max(0.);
     let cloud = unit(state.cloud_cover);
     let rain = unit(state.rain);
     let tornado = unit(state.tornado);
-    let phase = state.elapsed / WEATHER_CYCLE_SECONDS * TAU;
-    let motion = if options.reduced_motion {
-        phase * 0.12
-    } else {
-        phase
-    };
+    let motion = art.motion_phase;
     let flash = if options.reduced_motion
         || session.paused
         || session.in_scene
@@ -903,12 +1032,15 @@ fn present_weather(
         if let Some(mut material) = materials.get_mut(handle) {
             let shade =
                 (0.34 + daylight * 0.4) * (1. - cloud * 0.71) + layer as f32 * 0.025 + flash * 0.04;
-            material.base_color = Color::srgba(
+            let color = Color::srgba(
                 shade * 0.94,
                 shade,
                 shade * 1.04,
                 (cloud * 1.4 - layer as f32 * 0.12).clamp(0., 0.94),
             );
+            if material.base_color != color {
+                material.base_color = color;
+            }
         }
     }
     for (handle, alpha, color) in [
@@ -924,19 +1056,25 @@ fn present_weather(
     ] {
         if let Some(mut material) = materials.get_mut(handle) {
             let shade = color * (0.65 + daylight * 0.35);
-            material.base_color = Color::srgba(shade.x, shade.y, shade.z, alpha);
+            let base_color = Color::srgba(shade.x, shade.y, shade.z, alpha);
+            if material.base_color != base_color {
+                material.base_color = base_color;
+            }
         }
     }
     for (part, mut transform, mut visibility) in &mut parts {
-        let visible;
         match *part {
             WeatherPart::Cloud { index, layer } => {
                 let cluster = index / 3;
                 let a = cluster as f32 * 2.399_963 + layer as f32 * 0.45;
                 let radius = 22. + hash(cluster as u32 * 13 + layer as u32) * 78.;
                 let density = ease((cloud - layer as f32 * 0.12) * 1.5);
+                if density <= 0.01 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
                 let drift = Vec3::new((motion + a).sin() * 9., 0., (motion + a).cos() * 6.);
-                *transform = Transform::from_translation(
+                let target = Transform::from_translation(
                     Vec3::new(
                         a.cos() * radius - 12.,
                         48. + layer as f32 * 9.,
@@ -950,20 +1088,30 @@ fn present_weather(
                         10. + hash(index as u32 + 7) * 12.,
                     ) * density,
                 );
-                visible = density > 0.01;
+                transform.set_if_neq(target);
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Funnel => {
-                *transform = Transform::from_translation(TORNADO_CENTER)
+                if tornado <= 0.015 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
+                let target = Transform::from_translation(TORNADO_CENTER)
                     .with_rotation(Quat::from_rotation_y(motion * 28.))
                     .with_scale(Vec3::new(tornado, 0.2 + tornado * 0.8, tornado));
-                visible = tornado > 0.015;
+                transform.set_if_neq(target);
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Strand(index) => {
+                if tornado <= 0.025 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
                 let t = (index as f32 + 0.5) / art.budget.strands as f32;
                 let y = 0.5 + t * (FUNNEL_HEIGHT - 1.);
                 let angle = index as f32 * 2.4 + motion * (28. + index as f32 % 4.);
                 let radius = funnel_radius(t) * tornado;
-                *transform = Transform::from_translation(
+                let target = Transform::from_translation(
                     TORNADO_CENTER
                         + Vec3::new(
                             angle.cos() * radius,
@@ -973,14 +1121,19 @@ fn present_weather(
                 )
                 .with_rotation(Quat::from_rotation_y(-angle))
                 .with_scale(Vec3::new(0.7 + t * 1.8, 0.8 + t * 0.9, 0.55 + t * 1.3) * tornado);
-                visible = tornado > 0.025;
+                transform.set_if_neq(target);
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Debris(index) => {
+                if tornado <= 0.04 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
                 let seed = hash(index as u32 + 190);
                 let angle = index as f32 * 2.399_963 + motion * (40. + index as f32);
                 let radius = (2.2 + seed * 7.) * tornado;
                 let y = 0.5 + ((motion * 5. + seed * TAU).sin() * 0.5 + 0.5) * (2. + seed * 11.);
-                *transform = Transform::from_translation(
+                let target = Transform::from_translation(
                     TORNADO_CENTER
                         + Vec3::new(angle.cos() * radius, y * tornado, angle.sin() * radius),
                 )
@@ -991,70 +1144,80 @@ fn present_weather(
                     seed * TAU,
                 ))
                 .with_scale(Vec3::new(0.15 + seed * 0.4, 0.06, 0.12 + seed * 0.22) * tornado);
-                visible = tornado > 0.04;
+                transform.set_if_neq(target);
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Dust(index) => {
+                if tornado <= 0.025 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
                 let angle = index as f32 * TAU / art.budget.dust as f32 + motion * 22.;
                 let radius = (3.1 + hash(index as u32) * 3.3) * tornado;
-                *transform = Transform::from_translation(
+                let target = Transform::from_translation(
                     TORNADO_CENTER + Vec3::new(angle.cos() * radius, 0.35, angle.sin() * radius),
                 )
                 .with_rotation(Quat::from_rotation_y(-angle))
                 .with_scale(Vec3::new(2.7, 0.48, 1.35) * tornado);
-                visible = tornado > 0.025;
+                transform.set_if_neq(target);
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Rain { column, drop } => {
                 let field = art.columns[column];
                 let fill = (rain * art.budget.drops as f32).ceil() as usize;
-                visible = rain > 0.01 && field.valid && drop < fill;
-                if visible {
-                    let height = (field.top - field.bottom).max(0.4);
-                    let progress = (state.elapsed * (11. + rain * 6.) / height
-                        + hash(column as u32 * 41 + 8)
-                        + drop as f32 / art.budget.drops as f32)
-                        .fract();
-                    let length = if options.reduced_motion {
-                        0.22
-                    } else {
-                        0.48 + rain * 0.34
-                    };
-                    let y = field.top - progress * height;
-                    let wind = state.gust_at(field.point) * 0.018;
-                    let bottom = Vec3::new(field.point.x, y.max(field.bottom), field.point.z);
-                    let top = bottom
-                        + Vec3::new(-wind.x, length.min(field.top - bottom.y).max(0.01), -wind.z);
-                    *transform = beam_transform(bottom, top, 0.012 + rain * 0.006);
+                if rain <= 0.01 || !field.valid || drop >= fill {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
                 }
+                let height = (field.top - field.bottom).max(0.4);
+                let progress = (field.phase
+                    + hash(column as u32 * 41 + 8)
+                    + drop as f32 / art.budget.drops as f32)
+                    .fract();
+                let length = if options.reduced_motion {
+                    0.22
+                } else {
+                    0.48 + rain * 0.34
+                };
+                let y = field.top - progress * height;
+                let wind = state.gust_at(field.point) * 0.018;
+                let bottom = Vec3::new(field.point.x, y.max(field.bottom), field.point.z);
+                let top = bottom
+                    + Vec3::new(-wind.x, length.min(field.top - bottom.y).max(0.01), -wind.z);
+                transform.set_if_neq(beam_transform(bottom, top, 0.012 + rain * 0.006));
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Splash(column) => {
                 let field = art.columns[column];
-                let height = (field.top - field.bottom).max(0.4);
-                let progress = (state.elapsed * (11. + rain * 6.) / height
-                    + hash(column as u32 * 41 + 8))
-                .fract();
-                visible = rain > 0.1 && field.valid && progress < 0.24;
+                let progress = (field.phase + hash(column as u32 * 41 + 8)).fract();
+                if rain <= 0.1 || !field.valid || progress >= 0.24 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
                 let size = 0.035 + progress * 0.9;
-                *transform = Transform::from_translation(Vec3::new(
+                let target = Transform::from_translation(Vec3::new(
                     field.point.x,
                     field.bottom,
                     field.point.z,
                 ))
                 .with_scale(Vec3::new(size, 1., size));
+                transform.set_if_neq(target);
+                visibility.set_if_neq(Visibility::Inherited);
             }
             WeatherPart::Bolt(index) => {
-                visible = flash > 0.025;
-                if visible {
-                    let (from, to) =
-                        bolt_segment(index, state.strike_sequence, state.strike_position);
-                    *transform = beam_transform(from, to, if index < 14 { 0.065 } else { 0.035 });
+                if flash <= 0.025 {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
                 }
+                let (from, to) = bolt_segment(index, state.strike_sequence, state.strike_position);
+                transform.set_if_neq(beam_transform(
+                    from,
+                    to,
+                    if index < 14 { 0.065 } else { 0.035 },
+                ));
+                visibility.set_if_neq(Visibility::Inherited);
             }
         }
-        *visibility = if visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
     }
 }
 

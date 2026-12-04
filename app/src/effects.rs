@@ -10,7 +10,10 @@ pub struct EffectsPlugin;
 impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SuspenseState>()
-            .add_systems(Startup, setup_suspense_overlay.after(GameSet::Setup))
+            .add_systems(
+                Startup,
+                (setup_suspense_overlay, setup_dust_pool).after(GameSet::Setup),
+            )
             .add_systems(
                 Update,
                 (spawn_impacts, update_suspense_overlay, animate)
@@ -224,6 +227,30 @@ struct Dust {
     attempt: u32,
     size: f32,
 }
+
+#[derive(Component)]
+struct DustSlot {
+    size: f32,
+}
+
+const MAX_DUST: usize = 128;
+
+fn setup_dust_pool(mut commands: Commands, art: Res<Art>) {
+    let mesh = art.mesh(Shape::Sphere);
+    let material = art.material(Paint::Cream);
+    for index in 0..MAX_DUST {
+        let size = 0.025 + (index % 3) as f32 * 0.012;
+        commands.spawn((
+            Name::new("Impact dust"),
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform::from_scale(Vec3::splat(size)),
+            Visibility::Hidden,
+            DustSlot { size },
+        ));
+    }
+}
+
 pub(crate) fn decorate(commands: &mut Commands, entity: Entity, piece: &Piece, seed: usize) {
     if piece.name == "Angular tree canopy" {
         commands.entity(entity).insert(LeafSway {
@@ -235,31 +262,42 @@ pub(crate) fn decorate(commands: &mut Commands, entity: Entity, piece: &Piece, s
 fn spawn_impacts(
     mut commands: Commands,
     mut cues: MessageReader<SoundCue>,
-    art: Res<Art>,
     session: Res<Session>,
-    dust: Query<(), With<Dust>>,
+    mut slots: Query<(Entity, &DustSlot, &mut Transform, &mut Visibility), Without<Dust>>,
+    mut free_slots: Local<Vec<Entity>>,
 ) {
-    let mut capacity = 128_usize.saturating_sub(dust.iter().len());
+    free_slots.clear();
+    let mut collected = false;
     for cue in cues.read() {
         let SoundCue::Impact(position) = cue else {
             continue;
         };
-        if session.paused || session.outcome != Outcome::Exploring {
+        if session.paused
+            || session.outcome != Outcome::Exploring
+            || !position.is_finite()
+            || position.abs().max_element() > 100_000.
+        {
             continue;
         }
-        for i in 0..6.min(capacity) {
+        if !collected {
+            if free_slots.capacity() < MAX_DUST {
+                free_slots.reserve(MAX_DUST - free_slots.capacity());
+            }
+            free_slots.extend(slots.iter_mut().map(|(entity, _, _, _)| entity));
+            collected = true;
+        }
+        for i in 0..6 {
+            let Some(entity) = free_slots.pop() else {
+                break;
+            };
             let angle = i as f32 * std::f32::consts::TAU / 6.;
-            let size = 0.025 + (i % 3) as f32 * 0.012;
-            let entity = art.spawn(
-                &mut commands,
-                &Piece {
-                    name: "Impact dust",
-                    paint: Paint::Cream,
-                    shape: Shape::Sphere,
-                    transform: Transform::from_translation(*position + Vec3::Y * 0.03)
-                        .with_scale(Vec3::splat(size)),
-                },
-            );
+            let Ok((_, slot, mut transform, mut visibility)) = slots.get_mut(entity) else {
+                continue;
+            };
+            let size = slot.size;
+            *transform = Transform::from_translation(*position + Vec3::Y * 0.03)
+                .with_scale(Vec3::splat(size));
+            visibility.set_if_neq(Visibility::Inherited);
             commands.entity(entity).insert(Dust {
                 velocity: Vec3::new(angle.sin() * 0.7, 0.3 + i as f32 * 0.04, angle.cos() * 0.7),
                 remaining: 0.5,
@@ -267,36 +305,48 @@ fn spawn_impacts(
                 size,
             });
         }
-        capacity = capacity.saturating_sub(6);
     }
 }
 fn animate(
-    mut commands: Commands,
     time: Res<Time>,
     session: Res<Session>,
+    mut commands: Commands,
     mut age: Local<f32>,
-    mut dust: Query<(Entity, &mut Dust, &mut Transform)>,
+    mut dust: Query<(Entity, &mut Dust, &mut Transform, &mut Visibility)>,
     mut leaves: Query<(&LeafSway, &mut Transform), Without<Dust>>,
 ) {
     if session.paused || session.outcome != Outcome::Exploring {
         return;
     }
-    let dt = time.delta_secs();
-    *age += dt;
-    for (entity, mut dust, mut tf) in &mut dust {
-        dust.remaining -= dt;
-        if dust.remaining <= 0. || dust.attempt != session.attempts {
-            commands.entity(entity).despawn();
+    let dt = crate::player::bounded_dt(time.delta_secs());
+    *age = (*age + dt).rem_euclid(10. * std::f32::consts::PI);
+    for (entity, mut dust, mut tf, mut visibility) in &mut dust {
+        if dust.attempt != session.attempts {
+            dust.remaining = 0.;
+        }
+        if dust.remaining <= 0. {
+            visibility.set_if_neq(Visibility::Hidden);
             continue;
         }
-        tf.translation += dust.velocity * dt;
-        dust.velocity *= (-3. * dt).exp();
+        dust.remaining -= dt;
+        if dust.remaining <= 0. {
+            dust.remaining = 0.;
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        if dt == 0. {
+            continue;
+        }
+        let decay = (-3. * dt).exp();
+        tf.translation += dust.velocity * ((1. - decay) / 3.);
+        dust.velocity *= decay;
         tf.scale = Vec3::splat(dust.size * (dust.remaining / 0.5).sqrt());
     }
     for (leaf, mut tf) in &mut leaves {
-        *tf = leaf.rest;
-        tf.rotate_z((*age * 0.8 + leaf.phase).sin() * 0.014);
-        tf.translation.x += (*age * 0.6 + leaf.phase).sin() * 0.035;
+        let mut target = leaf.rest;
+        target.rotate_z((*age * 0.8 + leaf.phase).sin() * 0.014);
+        target.translation.x += (*age * 0.6 + leaf.phase).sin() * 0.035;
+        tf.set_if_neq(target);
     }
 }
 
