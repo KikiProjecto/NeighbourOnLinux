@@ -137,14 +137,15 @@ fn byte(value: f32) -> u8 {
     (value.clamp(0., 1.) * 255.).round() as u8
 }
 
-fn normal_texel(paint: Paint, u: f32, v: f32) -> [u8; 4] {
+fn normal_texel(heights: &[f32], x: usize, y: usize) -> [u8; 4] {
     let step = 1. / SURFACE_SIZE as f32;
-    let dx = (painted_sample(paint, u + step, v).height
-        - painted_sample(paint, u - step, v).height)
-        / (2. * step);
-    let dy = (painted_sample(paint, u, v + step).height
-        - painted_sample(paint, u, v - step).height)
-        / (2. * step);
+    let size = SURFACE_SIZE as usize;
+    let left = y * size + (x + size - 1) % size;
+    let right = y * size + (x + 1) % size;
+    let down = ((y + size - 1) % size) * size + x;
+    let up = ((y + 1) % size) * size + x;
+    let dx = (heights[right] - heights[left]) / (2. * step);
+    let dy = (heights[up] - heights[down]) / (2. * step);
     // OpenGL/right-handed tangent normals; never upload these as sRGB.
     let normal = Vec3::new(-dx, -dy, 1.).normalize();
     [
@@ -232,20 +233,20 @@ pub fn surface(paint: Paint, images: &mut Assets<Image>) -> StandardMaterial {
     }
     let capacity = (SURFACE_SIZE * SURFACE_SIZE * 4) as usize;
     let mut albedo = Vec::with_capacity(capacity);
-    let mut normals = Vec::with_capacity(capacity);
     let mut orm = Vec::with_capacity(capacity);
+    let mut heights = Vec::with_capacity((SURFACE_SIZE * SURFACE_SIZE) as usize);
     for y in 0..SURFACE_SIZE {
         for x in 0..SURFACE_SIZE {
             let u = (x as f32 + 0.5) / SURFACE_SIZE as f32;
             let v = (y as f32 + 0.5) / SURFACE_SIZE as f32;
             let sample = painted_sample(paint, u, v);
+            heights.push(sample.height);
             albedo.extend_from_slice(&[
                 byte(sample.albedo[0]),
                 byte(sample.albedo[1]),
                 byte(sample.albedo[2]),
                 255,
             ]);
-            normals.extend_from_slice(&normal_texel(paint, u, v));
             // Bevy reads AO from R, perceptual roughness from G, metal from B.
             orm.extend_from_slice(&[
                 byte(sample.occlusion),
@@ -253,6 +254,12 @@ pub fn surface(paint: Paint, images: &mut Assets<Image>) -> StandardMaterial {
                 byte(sample.metallic),
                 255,
             ]);
+        }
+    }
+    let mut normals = Vec::with_capacity(capacity);
+    for y in 0..SURFACE_SIZE as usize {
+        for x in 0..SURFACE_SIZE as usize {
+            normals.extend_from_slice(&normal_texel(&heights, x, y));
         }
     }
     material.base_color_texture = Some(image(albedo, SURFACE_SIZE, true, images));

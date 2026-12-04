@@ -14,6 +14,7 @@ use bevy::{
         view::{ColorGrading, ColorGradingGlobal, ColorGradingSection},
     },
 };
+use std::collections::HashMap;
 
 pub struct VisualStylePlugin;
 impl Plugin for VisualStylePlugin {
@@ -99,16 +100,23 @@ fn sky_texels() -> Vec<(f32, f32)> {
                 // A soft brush edge, evaluated once in direction space so cube
                 // boundaries cannot introduce seams. No animated cloud noise.
                 let brush = (direction.x * 27. + direction.z * 18. + direction.y * 19.).sin();
-                texels.push((direction.y, cloud * (0.94 + brush * 0.06)));
+                texels.push((
+                    direction.y.max(0.).sqrt(),
+                    cloud * (0.94 + brush * 0.06),
+                ));
             }
         }
     }
     texels
 }
-fn sky_bytes(texels: &[(f32, f32)], hour: f32) -> Vec<u8> {
+fn sky_blend(hour: f32) -> (f32, f32) {
     let altitude = ((hour - 6.) / 24. * std::f32::consts::TAU).sin();
     let day = ((altitude + 0.12) / 0.42).clamp(0., 1.);
     let sunset = (1. - (altitude.abs() / 0.45).clamp(0., 1.)) * day;
+    (day, sunset)
+}
+fn sky_bytes(texels: &[(f32, f32)], hour: f32) -> Vec<u8> {
+    let (day, sunset) = sky_blend(hour);
     let zenith = Vec3::new(0.012, 0.025, 0.065).lerp(Vec3::new(0.18, 0.42, 0.61), day);
     let horizon = Vec3::new(0.055, 0.075, 0.12)
         .lerp(Vec3::new(0.76, 0.8, 0.75), day)
@@ -119,9 +127,7 @@ fn sky_bytes(texels: &[(f32, f32)], hour: f32) -> Vec<u8> {
     texels
         .iter()
         .flat_map(|&(height, cloud)| {
-            let color = horizon
-                .lerp(zenith, height.max(0.).sqrt())
-                .lerp(clouds, cloud * 0.76);
+            let color = horizon.lerp(zenith, height).lerp(clouds, cloud * 0.76);
             [
                 (color.x * 255.) as u8,
                 (color.y * 255.) as u8,
@@ -138,10 +144,17 @@ fn setup(
     cameras: Query<Entity, With<GameCamera>>,
 ) {
     let texels = sky_texels();
+    let mut palette: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
     // Preload the small palette sequence at startup. Gameplay only switches
     // handles; it never allocates/reuploads a sky texture during an encounter.
     let frames: Vec<_> = (0..SKY_STEPS)
         .map(|step| {
+            let hour = step as f32 * 24. / SKY_STEPS as f32;
+            let (day, sunset) = sky_blend(hour);
+            let key = (day.to_bits(), sunset.to_bits());
+            if let Some(handle) = palette.get(&key) {
+                return handle.clone();
+            }
             let mut image = Image::new(
                 Extent3d {
                     width: SKY_SIZE,
@@ -149,7 +162,7 @@ fn setup(
                     depth_or_array_layers: 6,
                 },
                 TextureDimension::D2,
-                sky_bytes(&texels, step as f32 * 24. / SKY_STEPS as f32),
+                sky_bytes(&texels, hour),
                 TextureFormat::Rgba8UnormSrgb,
                 RenderAssetUsages::RENDER_WORLD,
             );
@@ -157,7 +170,9 @@ fn setup(
                 dimension: Some(TextureViewDimension::Cube),
                 ..default()
             });
-            images.add(image)
+            let handle = images.add(image);
+            palette.insert(key, handle.clone());
+            handle
         })
         .collect();
     let index = (clock.hour / 24. * SKY_STEPS as f32) as usize % SKY_STEPS;
@@ -181,18 +196,26 @@ fn paint_sky(
 ) {
     let index = (clock.hour / 24. * SKY_STEPS as f32) as usize % SKY_STEPS;
     let changed = sky.index != index;
-    sky.index = index;
+    if changed {
+        sky.index = index;
+    }
     let transmission = weather
         .as_deref()
         .map_or(1., |weather| weather.sky_transmission());
     for mut camera in &mut cameras {
         if changed {
-            camera.image = Some(sky.images[index].clone());
+            let image = &sky.images[index];
+            if camera.image.as_ref() != Some(image) {
+                camera.image = Some(image.clone());
+            }
         }
         // The preloaded painted day/night palette remains allocation-free;
         // actual moving cloud layers live in weather.rs above the environment.
         // Apply cover even when the clock has not advanced to another palette.
-        camera.brightness = 1200. * transmission;
+        let brightness = 1200. * transmission;
+        if camera.brightness != brightness {
+            camera.brightness = brightness;
+        }
     }
 }
 
