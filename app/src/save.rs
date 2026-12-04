@@ -22,7 +22,12 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::JoinHandle,
 };
 
 const VERSION: u32 = 1;
@@ -52,7 +57,7 @@ impl Plugin for SavePlugin {
             .interactive()
             .then(|| data_directory(options))
             .flatten();
-        let status = match &directory {
+        let mut status = match &directory {
             Some(dir) => match read_save(dir, app.world().resource::<HousePlan>()) {
                 Ok(Some(_)) => SaveStatus {
                     available: true,
@@ -69,24 +74,50 @@ impl Plugin for SavePlugin {
             },
             None => SaveStatus::default(),
         };
+        #[cfg(not(test))]
+        let writer = if directory.is_some() {
+            match WriteWorker::spawn() {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    status.message = format!("Background saving could not start: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let runtime = SaveRuntime {
             players,
             pickups,
             directory,
+            #[cfg(not(test))]
+            writer,
             preferences: Preferences::capture(options),
+            pending_preferences: None,
             fingerprint: None,
+            pending_save: None,
+            in_flight: None,
             checkpoint: Checkpoint::spawn(),
             attempt: 0,
             elapsed: 0.,
             retry_in: 0.,
             preferences_retry_in: 0.,
+            #[cfg(not(test))]
+            writer_retry_in: 0.,
             started: false,
         };
         app.insert_resource(status)
             .insert_resource(runtime)
             .init_resource::<SaveRequests>()
             // Equipment also reconciles Update restarts and pickups in PostUpdate.
-            .add_systems(PostUpdate, persist.after(EquipmentSet::Presentation));
+            .add_systems(
+                PostUpdate,
+                persist
+                    .after(EquipmentSet::Presentation)
+                    .run_if(not(app_exit_requested)),
+            )
+            // Catch requests emitted by systems scheduled after PostUpdate too.
+            .add_systems(Last, persist_on_exit.run_if(app_exit_requested));
     }
 }
 
@@ -95,14 +126,159 @@ struct SaveRuntime {
     players: QueryState<&'static Player>,
     pickups: QueryState<&'static Pickup>,
     directory: Option<PathBuf>,
+    #[cfg(not(test))]
+    writer: Option<WriteWorker>,
     preferences: Preferences,
+    pending_preferences: Option<Preferences>,
     fingerprint: Option<RunProgress>,
+    pending_save: Option<SaveIntent>,
+    in_flight: Option<InFlightWrite>,
     checkpoint: Checkpoint,
     attempt: u32,
     elapsed: f32,
     retry_in: f32,
     preferences_retry_in: f32,
+    #[cfg(not(test))]
+    writer_retry_in: f32,
     started: bool,
+}
+
+#[derive(Clone)]
+struct SaveIntent {
+    document: SaveDocument,
+    notify: bool,
+}
+
+enum WriteEffect {
+    Preferences(Preferences),
+    Save {
+        document: SaveDocument,
+        notify: bool,
+    },
+}
+
+struct InFlightWrite {
+    id: u64,
+    effect: WriteEffect,
+}
+
+struct WriteJob {
+    id: u64,
+    target: PathBuf,
+    bytes: Vec<u8>,
+}
+
+struct WriteResult {
+    id: u64,
+    result: Result<(), String>,
+}
+
+struct WriteWorker {
+    sender: Option<SyncSender<WriteJob>>,
+    receiver: Mutex<Receiver<WriteResult>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WriteWorker {
+    fn spawn() -> std::io::Result<Self> {
+        let (job_sender, job_receiver) = mpsc::sync_channel::<WriteJob>(1);
+        let (result_sender, result_receiver) = mpsc::channel::<WriteResult>();
+        let thread = std::thread::Builder::new()
+            .name("neighbour-save-writer".into())
+            .spawn(move || {
+                while let Ok(job) = job_receiver.recv() {
+                    let result = atomic_write(&job.target, job.id, &job.bytes);
+                    if result_sender.send(WriteResult { id: job.id, result }).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender: Some(job_sender),
+            receiver: Mutex::new(result_receiver),
+            thread: Some(thread),
+        })
+    }
+
+    fn try_result(&self) -> Option<WriteResult> {
+        self.receiver.lock().ok()?.try_recv().ok()
+    }
+
+    fn wait_result(&self) -> Option<WriteResult> {
+        self.receiver.lock().ok()?.recv().ok()
+    }
+
+    fn send(&self, job: WriteJob) -> Result<(), WriteJob> {
+        match self.sender.as_ref() {
+            Some(sender) => sender.send(job).map_err(|error| error.0),
+            None => Err(job),
+        }
+    }
+}
+
+impl Drop for SaveRuntime {
+    fn drop(&mut self) {
+        let Some(directory) = self.directory.as_deref() else {
+            return;
+        };
+        #[cfg(not(test))]
+        if let Some(mut writer) = self.writer.take() {
+            if let Some(preferences) = self.pending_preferences.take()
+                && let Ok(bytes) = serde_json::to_vec_pretty(&preferences)
+            {
+                shutdown_write(&mut writer, directory.join("preferences.json"), bytes);
+            }
+            if let Some(save) = self.pending_save.take()
+                && let Ok(bytes) = serde_json::to_vec_pretty(&save.document)
+            {
+                shutdown_write(&mut writer, directory.join("save.json"), bytes);
+            }
+            // Closing the sender lets the worker finish an accepted durable write
+            // and exit before its JoinHandle is released.
+            writer.sender.take();
+            if let Some(thread) = writer.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        #[cfg(not(test))]
+        if self.writer.is_none() {
+            if let Some(preferences) = self.pending_preferences.take()
+                && let Ok(bytes) = serde_json::to_vec_pretty(&preferences)
+            {
+                let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+                let _ = atomic_write(&directory.join("preferences.json"), id, &bytes);
+            }
+            if let Some(save) = self.pending_save.take()
+                && let Ok(bytes) = serde_json::to_vec_pretty(&save.document)
+            {
+                let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+                let _ = atomic_write(&directory.join("save.json"), id, &bytes);
+            }
+        }
+        #[cfg(test)]
+        let _ = directory;
+    }
+}
+
+fn shutdown_write(writer: &mut WriteWorker, target: PathBuf, bytes: Vec<u8>) {
+    let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+    let job = WriteJob { id, target, bytes };
+    let Some(sender) = writer.sender.as_ref() else {
+        let _ = atomic_write(&job.target, job.id, &job.bytes);
+        return;
+    };
+    if let Err(error) = sender.send(job) {
+        let job = error.0;
+        let _ = atomic_write(&job.target, job.id, &job.bytes);
+    }
+}
+
+fn app_exit_requested(messages: Option<Res<Messages<AppExit>>>) -> bool {
+    messages.is_some_and(|messages| !messages.is_empty())
+}
+
+fn persist_on_exit(world: &mut World) {
+    persist(world);
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -560,20 +736,32 @@ fn read_save(directory: &Path, plan: &HousePlan) -> Result<Option<SaveDocument>,
     Ok(document)
 }
 
+#[cfg(test)]
 fn write_document<T: Serialize>(directory: &Path, name: &str, document: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(document).map_err(|e| e.to_string())?;
-    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let serial = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+    atomic_write(&directory.join(name), serial, &bytes)
+}
+
+fn atomic_write(target: &Path, serial: u64, bytes: &[u8]) -> Result<(), String> {
+    let directory = target
+        .parent()
+        .ok_or_else(|| "The save file has no parent directory.".to_string())?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| "The save file has no filename.".to_string())?
+        .to_string_lossy();
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let temporary = directory.join(format!(".{name}-{}-{serial}.tmp", std::process::id()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, directory.join(name))?;
+        fs::rename(&temporary, target)?;
         Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {
@@ -600,27 +788,55 @@ fn persist_enabled(
     directory: &Path,
     requests: SaveRequests,
 ) {
+    collect_write_results(runtime, world);
     let dt = world
         .get_resource::<Time>()
         .map_or(0., |time| time.delta_secs().min(0.1));
     runtime.elapsed += dt;
     runtime.retry_in = (runtime.retry_in - dt).max(0.);
     runtime.preferences_retry_in = (runtime.preferences_retry_in - dt).max(0.);
+    #[cfg(not(test))]
+    {
+        runtime.writer_retry_in = (runtime.writer_retry_in - dt).max(0.);
+    }
+    let quitting = world
+        .get_resource::<Messages<AppExit>>()
+        .is_some_and(|messages| !messages.is_empty());
     let preferences = Preferences::capture(world.resource::<LaunchOptions>());
-    if preferences != runtime.preferences && runtime.preferences_retry_in <= 0. {
-        match preferences
-            .validate()
-            .and_then(|()| write_document(directory, "preferences.json", &preferences))
-        {
-            Ok(()) => runtime.preferences = preferences,
-            Err(error) => {
-                runtime.preferences_retry_in = 10.;
-                world.resource_mut::<SaveStatus>().message =
-                    format!("Settings could not be saved: {error}");
-            }
+    let latest_preferences = runtime
+        .pending_preferences
+        .as_ref()
+        .or_else(|| match runtime.in_flight.as_ref().map(|write| &write.effect) {
+            Some(WriteEffect::Preferences(preferences)) => Some(preferences),
+            _ => None,
+        })
+        .unwrap_or(&runtime.preferences);
+    if &preferences != latest_preferences {
+        if runtime.preferences_retry_in <= 0. || quitting {
+            runtime.pending_preferences = Some(preferences);
+        }
+    } else if runtime
+        .pending_preferences
+        .as_ref()
+        .is_some_and(|pending| pending == &preferences)
+    {
+        // A queued preference update may be superseded by the durable value.
+        if runtime.in_flight.as_ref().is_none_or(|write| {
+            !matches!(&write.effect, WriteEffect::Preferences(active) if active != &preferences)
+        }) {
+            runtime.pending_preferences = None;
         }
     }
+
     if requests.load {
+        // Loading must observe the newest accepted checkpoint. Finish bounded
+        // background work before reading so a prior autosave cannot overwrite
+        // the restored run after the load completes.
+        if !flush_pending_writes(runtime, directory, world) {
+            world.resource_mut::<SaveStatus>().message =
+                "A save is still pending. Wait for it to finish before loading.".into();
+            return;
+        }
         match read_save(directory, world.resource::<HousePlan>()) {
             Ok(Some(document)) => match restore(world, &document) {
                 Ok(()) => {
@@ -652,11 +868,16 @@ fn persist_enabled(
         }
         return;
     }
+
     let session = world.resource::<Session>();
     if session.in_scene
         || session.outcome != Outcome::Exploring
         || world.resource::<NewGameRequested>().0
     {
+        dispatch_next_write(runtime, directory, world);
+        if quitting {
+            flush_pending_writes(runtime, directory, world);
+        }
         return;
     }
     if session.attempts != runtime.attempt {
@@ -670,6 +891,10 @@ fn persist_enabled(
         runtime.started = true;
     }
     if !runtime.started {
+        dispatch_next_write(runtime, directory, world);
+        if quitting {
+            flush_pending_writes(runtime, directory, world);
+        }
         return;
     }
 
@@ -692,32 +917,24 @@ fn persist_enabled(
             runtime.checkpoint = checkpoint;
         }
     }
-    let quitting = world
-        .get_resource::<Messages<AppExit>>()
-        .is_some_and(|messages| !messages.is_empty());
+    let active_progress = runtime.pending_save.as_ref().map(|save| &save.document.progress);
+    let in_flight_progress = runtime.in_flight.as_ref().and_then(|write| match &write.effect {
+        WriteEffect::Save { document, .. } => Some(&document.progress),
+        WriteEffect::Preferences(_) => None,
+    });
+    let latest_scheduled = active_progress
+        .or(in_flight_progress)
+        .or(runtime.fingerprint.as_ref());
+    let changed_since_schedule = latest_scheduled != Some(&progress);
+    let has_save_in_flight = active_progress.is_some() || in_flight_progress.is_some();
     let automatic = gameplay
         && !world.resource::<Session>().paused
-        && (runtime.fingerprint.as_ref() != Some(&progress) || runtime.elapsed >= AUTOSAVE_SECONDS);
-    if !(requests.save || quitting || (automatic && runtime.retry_in <= 0.)) {
-        return;
-    }
-    let document = SaveDocument::capture(world, runtime.checkpoint.clone());
-    let result = document
-        .validate(world.resource::<HousePlan>())
-        .and_then(|()| write_document(directory, "save.json", &document));
-    match result {
-        Ok(()) => {
-            runtime.fingerprint = Some(document.progress);
-            runtime.elapsed = 0.;
-            runtime.retry_in = 0.;
-            let mut status = world.resource_mut::<SaveStatus>();
-            status.available = true;
-            status.message = "Journey saved.".into();
-            if requests.save && gameplay {
-                world.resource_mut::<Session>().tell("Journey saved.");
-            }
-        }
-        Err(error) => {
+        && (changed_since_schedule || (!has_save_in_flight && runtime.elapsed >= AUTOSAVE_SECONDS));
+    let should_save = requests.save || quitting || (automatic && runtime.retry_in <= 0.);
+
+    if should_save {
+        let document = SaveDocument::capture(world, runtime.checkpoint.clone());
+        if let Err(error) = document.validate(world.resource::<HousePlan>()) {
             runtime.retry_in = 10.;
             world.resource_mut::<SaveStatus>().message =
                 format!("The journey could not be saved: {error}");
@@ -726,6 +943,243 @@ fn persist_enabled(
                     .resource_mut::<Session>()
                     .tell("The journey could not be saved.");
             }
+        } else {
+            let notify = requests.save && gameplay;
+            let same_in_flight = runtime
+                .in_flight
+                .as_ref()
+                .is_some_and(|write| {
+                    matches!(&write.effect, WriteEffect::Save { document: active, .. } if active == &document)
+                });
+            let same_pending = runtime
+                .pending_save
+                .as_ref()
+                .is_some_and(|save| save.document == document);
+            if same_in_flight {
+                runtime.pending_save = None;
+                if notify
+                    && let Some(write) = runtime.in_flight.as_mut()
+                    && let WriteEffect::Save { notify, .. } = &mut write.effect
+                {
+                    *notify = true;
+                }
+            } else if same_pending {
+                if notify
+                    && let Some(save) = runtime.pending_save.as_mut()
+                {
+                    save.notify = true;
+                }
+            } else {
+                runtime.pending_save = Some(SaveIntent { document, notify });
+            }
+        }
+    }
+
+    dispatch_next_write(runtime, directory, world);
+    if quitting {
+        flush_pending_writes(runtime, directory, world);
+    }
+}
+
+fn collect_write_results(runtime: &mut SaveRuntime, world: &mut World) {
+    #[cfg(not(test))]
+    if let Some(writer) = &runtime.writer {
+        while let Some(result) = writer.try_result() {
+            if let Some(write) = runtime.in_flight.take() {
+                if write.id == result.id {
+                    finish_write(runtime, write.effect, result.result, world);
+                } else {
+                    runtime.in_flight = Some(write);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    let _ = (runtime, world);
+}
+
+fn dispatch_next_write(runtime: &mut SaveRuntime, directory: &Path, world: &mut World) -> bool {
+    if runtime.in_flight.is_some() {
+        return false;
+    }
+    #[cfg(not(test))]
+    if runtime.writer.is_none() {
+        if runtime.writer_retry_in > 0. {
+            return false;
+        }
+        match WriteWorker::spawn() {
+            Ok(writer) => runtime.writer = Some(writer),
+            Err(error) => {
+                runtime.writer_retry_in = 10.;
+                world.resource_mut::<SaveStatus>().message =
+                    format!("Background saving could not start: {error}");
+                return false;
+            }
+        }
+    }
+    let (name, bytes, effect) = if let Some(preferences) = runtime.pending_preferences.take() {
+        let bytes = match preferences
+            .validate()
+            .and_then(|()| serde_json::to_vec_pretty(&preferences).map_err(|error| error.to_string()))
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                runtime.preferences_retry_in = 10.;
+                runtime.pending_preferences = Some(preferences);
+                world.resource_mut::<SaveStatus>().message =
+                    format!("Settings could not be saved: {error}");
+                return false;
+            }
+        };
+        ("preferences.json", bytes, WriteEffect::Preferences(preferences))
+    } else if let Some(save) = runtime.pending_save.take() {
+        let bytes = match serde_json::to_vec_pretty(&save.document) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                runtime.retry_in = 10.;
+                runtime.pending_save = Some(save);
+                world.resource_mut::<SaveStatus>().message =
+                    format!("The journey could not be saved: {error}");
+                return false;
+            }
+        };
+        let effect = WriteEffect::Save {
+            document: save.document,
+            notify: save.notify,
+        };
+        ("save.json", bytes, effect)
+    } else {
+        return false;
+    };
+
+    let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+    let target = directory.join(name);
+    #[cfg(test)]
+    {
+        finish_write(
+            runtime,
+            effect,
+            atomic_write(&target, id, &bytes),
+            world,
+        );
+        true
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(writer) = runtime.writer.as_ref() {
+            match writer.send(WriteJob { id, target, bytes }) {
+                Ok(()) => runtime.in_flight = Some(InFlightWrite { id, effect }),
+                Err(_) => {
+                    runtime.writer.take();
+                    runtime.writer_retry_in = 10.;
+                    requeue_write(runtime, effect);
+                    world.resource_mut::<SaveStatus>().message =
+                        "Background saving stopped. The latest changes are queued for retry.".into();
+                }
+            }
+        } else {
+            runtime.writer_retry_in = 10.;
+            requeue_write(runtime, effect);
+        }
+        true
+    }
+}
+
+fn requeue_write(runtime: &mut SaveRuntime, effect: WriteEffect) {
+    match effect {
+        WriteEffect::Preferences(preferences) => {
+            runtime.pending_preferences = Some(preferences);
+        }
+        WriteEffect::Save { document, notify } => {
+            runtime.pending_save = Some(SaveIntent { document, notify });
+        }
+    }
+}
+
+fn finish_write(
+    runtime: &mut SaveRuntime,
+    effect: WriteEffect,
+    result: Result<(), String>,
+    world: &mut World,
+) {
+    match (effect, result) {
+        (WriteEffect::Preferences(preferences), Ok(())) => {
+            runtime.preferences = preferences;
+            runtime.preferences_retry_in = 0.;
+        }
+        (WriteEffect::Preferences(_), Err(error)) => {
+            runtime.preferences_retry_in = 10.;
+            world.resource_mut::<SaveStatus>().message =
+                format!("Settings could not be saved: {error}");
+        }
+        (
+            WriteEffect::Save {
+                document,
+                notify,
+            },
+            Ok(()),
+        ) => {
+            runtime.fingerprint = Some(document.progress.clone());
+            runtime.checkpoint = document.checkpoint.clone();
+            runtime.elapsed = 0.;
+            runtime.retry_in = 0.;
+            let mut status = world.resource_mut::<SaveStatus>();
+            status.available = true;
+            status.message = "Journey saved.".into();
+            drop(status);
+            if notify {
+                world.resource_mut::<Session>().tell("Journey saved.");
+            }
+        }
+        (WriteEffect::Save { notify, .. }, Err(error)) => {
+            runtime.retry_in = 10.;
+            world.resource_mut::<SaveStatus>().message =
+                format!("The journey could not be saved: {error}");
+            if notify {
+                world
+                    .resource_mut::<Session>()
+                    .tell("The journey could not be saved.");
+            }
+        }
+    }
+}
+
+fn flush_pending_writes(runtime: &mut SaveRuntime, directory: &Path, world: &mut World) -> bool {
+    loop {
+        if runtime.in_flight.is_none()
+            && !dispatch_next_write(runtime, directory, world)
+        {
+            return runtime.in_flight.is_none()
+                && runtime.pending_preferences.is_none()
+                && runtime.pending_save.is_none();
+        }
+        #[cfg(not(test))]
+        if let Some(result) = runtime.writer.as_ref().and_then(WriteWorker::wait_result) {
+            if let Some(write) = runtime.in_flight.take() {
+                if write.id == result.id {
+                    finish_write(runtime, write.effect, result.result, world);
+                } else {
+                    runtime.in_flight = Some(write);
+                    return false;
+                }
+            }
+        } else {
+            let Some(write) = runtime.in_flight.take() else {
+                return false;
+            };
+            finish_write(
+                runtime,
+                write.effect,
+                Err("The background save worker stopped.".into()),
+                world,
+            );
+        }
+        #[cfg(test)]
+        if runtime.in_flight.is_some() {
+            return false;
+        }
+        if runtime.pending_preferences.is_none() && runtime.pending_save.is_none() {
+            return runtime.in_flight.is_none();
         }
     }
 }
