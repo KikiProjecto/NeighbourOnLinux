@@ -344,39 +344,66 @@ impl HousePlan {
         end: Vec3,
         mut can_traverse: impl FnMut(Vec3, Vec3) -> bool,
     ) -> Vec<Vec3> {
+        let mut route = Vec::new();
+        self.route_where_with_scratch(
+            start,
+            end,
+            &mut can_traverse,
+            &mut RouteScratch::default(),
+            &mut route,
+        );
+        route
+    }
+
+    /// Reusable BFS storage for fixed-step callers that occasionally replan.
+    pub(crate) fn route_where_with_scratch(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mut can_traverse: impl FnMut(Vec3, Vec3) -> bool,
+        scratch: &mut RouteScratch,
+        route: &mut Vec<Vec3>,
+    ) {
+        route.clear();
         let (Some(start_id), Some(end_id)) = (self.nearest_node(start), self.nearest_node(end))
         else {
-            return vec![];
+            return;
         };
-        let mut previous = vec![None; self.navigation.len()];
-        let mut queue = VecDeque::from([start_id]);
-        previous[start_id] = Some(start_id);
-        while let Some(id) = queue.pop_front() {
+        scratch.previous.resize(self.navigation.len(), None);
+        scratch.previous.fill(None);
+        scratch.queue.clear();
+        scratch.queue.push_back(start_id);
+        scratch.previous[start_id] = Some(start_id);
+        while let Some(id) = scratch.queue.pop_front() {
             if id == end_id {
                 break;
             }
             for &next in &self.navigation[id].links {
-                if previous[next].is_none()
+                if scratch.previous[next].is_none()
                     && can_traverse(self.navigation[id].pos, self.navigation[next].pos)
                 {
-                    previous[next] = Some(id);
-                    queue.push_back(next);
+                    scratch.previous[next] = Some(id);
+                    scratch.queue.push_back(next);
                 }
             }
         }
-        if previous[end_id].is_none() {
-            return vec![];
+        if scratch.previous[end_id].is_none() {
+            return;
         }
-        let mut route = vec![];
         let mut current = end_id;
         while current != start_id {
             route.push(self.navigation[current].pos);
-            current = previous[current].expect("visited navigation node has a predecessor");
+            current = scratch.previous[current].expect("visited navigation node has a predecessor");
         }
         route.push(self.navigation[start_id].pos);
         route.reverse();
-        route
     }
+}
+
+#[derive(Default)]
+pub(crate) struct RouteScratch {
+    previous: Vec<Option<usize>>,
+    queue: VecDeque<usize>,
 }
 fn nav_distance(a: Vec3, b: Vec3) -> f32 {
     let d = a - b;

@@ -1,7 +1,7 @@
 //! A finite-state neighbor with occluded sight, hearing and graph-based navigation.
 use crate::{
     player::Player,
-    world::{CollisionWorld, HousePlan, NEIGHBOR_SPAWN, line_of_sight},
+    world::{Aabb, CollisionWorld, HousePlan, NEIGHBOR_SPAWN, RouteScratch, line_of_sight},
 };
 use bevy::prelude::*;
 
@@ -33,6 +33,9 @@ pub struct Neighbor {
     hearing_mask: f32,
     noise_interest: f32,
     noise_hold: f32,
+    route_candidates: Vec<Aabb>,
+    route_search: RouteScratch,
+    movement_candidates: Vec<Aabb>,
 }
 impl Default for Neighbor {
     fn default() -> Self {
@@ -53,6 +56,9 @@ impl Default for Neighbor {
             hearing_mask: 0.,
             noise_interest: 0.,
             noise_hold: 0.,
+            route_candidates: Vec::new(),
+            route_search: RouteScratch::default(),
+            movement_candidates: Vec::new(),
         }
     }
 }
@@ -112,6 +118,20 @@ impl Neighbor {
         player: &Player,
         plan: &HousePlan,
         collision: &CollisionWorld,
+    ) -> bool {
+        let mut candidates = std::mem::take(&mut self.movement_candidates);
+        let caught = self.tick_with_candidates(dt, player, plan, collision, &mut candidates);
+        self.movement_candidates = candidates;
+        caught
+    }
+
+    pub(crate) fn tick_with_candidates(
+        &mut self,
+        dt: f32,
+        player: &Player,
+        plan: &HousePlan,
+        collision: &CollisionWorld,
+        candidates: &mut Vec<Aabb>,
     ) -> bool {
         let colliders = &collision.solids;
         let dt = crate::player::bounded_dt(dt);
@@ -179,14 +199,28 @@ impl Neighbor {
         let direct = (self.target.y - self.body.pos.y).abs() < 0.45
             && clear_body_route(&self.body, self.target, colliders);
         if !direct && self.repath_in <= 0. {
-            self.route = plan.route_where(self.body.pos, self.target, |from, to| {
-                clear_navigation_edge(&self.body, from, to, colliders)
-            });
+            let body = &self.body;
+            let route_candidates = &mut self.route_candidates;
+            plan.route_where_with_scratch(self.body.pos, self.target, |from, to| {
+                clear_navigation_edge_with_scratch(
+                    body,
+                    from,
+                    to,
+                    colliders,
+                    route_candidates,
+                )
+            }, &mut self.route_search, &mut self.route);
             // Replanning midway through a long corridor must not send the
             // neighbor back to the node he just left every 0.9 seconds.
             self.waypoint = usize::from(self.route.get(1).is_some_and(|&next| {
                 (next.y - self.body.pos.y).abs() < 0.5
-                    && clear_navigation_edge(&self.body, self.body.pos, next, colliders)
+                    && clear_navigation_edge_with_scratch(
+                        &self.body,
+                        self.body.pos,
+                        next,
+                        colliders,
+                        &mut self.route_candidates,
+                    )
             }));
             self.repath_in = 0.9;
         }
@@ -215,18 +249,23 @@ impl Neighbor {
             };
             let movement = self.facing * (speed * dt).min(to.length());
             self.body.vel.y = (self.body.vel.y - 20. * dt).max(-25.);
-            self.body.translate(
+            self.body.translate_with_broadphase(
                 movement + Vec3::Y * self.body.vel.y * dt,
                 colliders,
                 STEP_HEIGHT,
+                candidates,
             );
             if self.body.on_ground {
                 self.body.vel.y = 0.;
             }
         } else {
             self.body.vel.y = (self.body.vel.y - 20. * dt).max(-25.);
-            self.body
-                .translate(Vec3::Y * self.body.vel.y * dt, colliders, STEP_HEIGHT);
+            self.body.translate_with_broadphase(
+                Vec3::Y * self.body.vel.y * dt,
+                colliders,
+                STEP_HEIGHT,
+                candidates,
+            );
             if self.body.on_ground {
                 self.body.vel.y = 0.;
             }
@@ -251,13 +290,24 @@ fn flat_distance(a: Vec3, b: Vec3) -> f32 {
 // Seeing a destination around a corner does not mean a full-width body fits.
 // Use an expanded obstacle segment for movement, keeping optical LOS for sight.
 fn clear_body_route(body: &Player, target: Vec3, colliders: &[crate::world::Aabb]) -> bool {
+    let margin = crate::player::PLAYER_HALF_WIDTH + 0.06;
+    let min_x = body.pos.x.min(target.x) - margin;
+    let max_x = body.pos.x.max(target.x) + margin;
+    let min_z = body.pos.z.min(target.z) - margin;
+    let max_z = body.pos.z.max(target.z) + margin;
     !colliders.iter().any(|bounds| {
         // A low obstacle still needs a step with headroom. Only supporting
         // contact is excluded here; the movement probe validates actual steps.
         if bounds.max.y <= body.pos.y + 0.001 || bounds.min.y >= body.pos.y + body.height() {
             return false;
         }
-        let margin = crate::player::PLAYER_HALF_WIDTH + 0.06;
+        if bounds.max.x < min_x
+            || bounds.min.x > max_x
+            || bounds.max.z < min_z
+            || bounds.min.z > max_z
+        {
+            return false;
+        }
         let expanded = crate::world::Aabb {
             min: Vec3::new(bounds.min.x - margin, -1000., bounds.min.z - margin),
             max: Vec3::new(bounds.max.x + margin, 1000., bounds.max.z + margin),
@@ -266,11 +316,22 @@ fn clear_body_route(body: &Player, target: Vec3, colliders: &[crate::world::Aabb
     })
 }
 
+#[cfg(test)]
 fn clear_navigation_edge(
     body: &Player,
     from: Vec3,
     to: Vec3,
     colliders: &[crate::world::Aabb],
+) -> bool {
+    clear_navigation_edge_with_scratch(body, from, to, colliders, &mut Vec::new())
+}
+
+fn clear_navigation_edge_with_scratch(
+    body: &Player,
+    from: Vec3,
+    to: Vec3,
+    colliders: &[crate::world::Aabb],
+    nearby: &mut Vec<Aabb>,
 ) -> bool {
     let mut probe = Player::new(from);
     probe.crouching = body.crouching;
@@ -293,11 +354,13 @@ fn clear_navigation_edge(
         min: from.min(to) - margin,
         max: from.max(to) + margin + Vec3::Y * body.height(),
     };
-    let nearby: Vec<_> = colliders
-        .iter()
-        .filter(|bounds| bounds.overlaps(&sweep))
-        .copied()
-        .collect();
+    nearby.clear();
+    nearby.extend(
+        colliders
+            .iter()
+            .filter(|bounds| bounds.overlaps(&sweep))
+            .copied(),
+    );
     // A tread center is not necessarily the supported height of the entire
     // footprint. Lift only onto overlapping support within one legal step;
     // never use vertical penetration resolution to pop through a closed gate.
@@ -324,7 +387,7 @@ fn clear_navigation_edge(
         }
         let movement = delta.normalize_or_zero() * delta.length().min(0.1);
         probe.vel.y = (probe.vel.y - 20. / 30.).max(-25.);
-        probe.translate(movement + Vec3::Y * probe.vel.y / 30., &nearby, STEP_HEIGHT);
+        probe.translate(movement + Vec3::Y * probe.vel.y / 30., nearby, STEP_HEIGHT);
         if probe.on_ground {
             probe.vel.y = 0.;
         }

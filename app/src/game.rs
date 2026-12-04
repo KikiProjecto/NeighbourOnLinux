@@ -4,7 +4,7 @@ use crate::{
     audio::SoundCue,
     items::{Inventory, ItemKind, MysteryDoor, Pickup, PuzzleProgress},
     motion::{MotionHistory, record_movement},
-    player::{MoveInput, Player},
+    player::{MAX_PITCH, MoveInput, Player},
     world::*,
 };
 use bevy::{
@@ -1188,7 +1188,7 @@ fn read_controls(
         let vertical = if options.invert_y { -1. } else { 1. };
         player.pitch = (player.pitch
             - motion.delta.y * 0.0023 * options.mouse_sensitivity * vertical)
-            .clamp(-1.48, 1.48);
+            .clamp(-MAX_PITCH, MAX_PITCH);
     }
     if keys.just_pressed(KeyCode::KeyF) {
         session.flashlight = !session.flashlight;
@@ -1202,6 +1202,7 @@ fn move_player(
     mut players: Query<&mut Player>,
     mut sound: MessageWriter<SoundCue>,
     mut neighbors: Query<&mut Neighbor>,
+    mut collision_candidates: Local<Vec<Aabb>>,
 ) {
     let MovementState {
         time,
@@ -1243,7 +1244,7 @@ fn move_player(
             0.25
         }
     });
-    p.step_with_wind(
+    p.step_with_wind_broadphase(
         dt,
         &MoveInput {
             forward: input.forward,
@@ -1256,6 +1257,7 @@ fn move_player(
         &collision.solids,
         gliding.then_some(3.),
         wind,
+        &mut collision_candidates,
     );
     let edges = p.step_events();
     if edges.jumped {
@@ -1416,8 +1418,13 @@ fn pickup_aim_distance(
 }
 
 fn sweep_fraction(from: Vec3, to: Vec3, half: Vec3, solids: &[Aabb]) -> f32 {
+    let ray_min = from.min(to) - half;
+    let ray_max = from.max(to) + half;
     solids
         .iter()
+        .filter(|solid| {
+            !solid.max.cmplt(ray_min).any() && !solid.min.cmpgt(ray_max).any()
+        })
         .filter_map(|solid| {
             let expanded = Aabb {
                 min: solid.min - half,
@@ -1476,37 +1483,64 @@ fn safe_release(
 
 /// Cover the entire footprint with coplanar support rectangles, including seams
 /// between floor slabs. Sampling just a center or corners would allow overhangs.
+#[cfg(test)]
 fn footprint_supported(bounds: &Aabb, solids: &[Aabb]) -> bool {
-    let supports: Vec<_> = solids
-        .iter()
-        .filter(|solid| {
-            (bounds.min.y - solid.max.y - PLACE_GAP).abs() < 0.01
-                && solid.max.x > bounds.min.x
-                && solid.min.x < bounds.max.x
-                && solid.max.z > bounds.min.z
-                && solid.min.z < bounds.max.z
-        })
-        .collect();
-    let mut edges = vec![bounds.min.x, bounds.max.x];
-    for support in &supports {
-        edges.push(support.min.x.clamp(bounds.min.x, bounds.max.x));
-        edges.push(support.max.x.clamp(bounds.min.x, bounds.max.x));
+    footprint_supported_with_scratch(bounds, solids, &mut PlacementGeometry::default())
+}
+
+#[derive(Default)]
+struct PlacementScratch {
+    bodies: Vec<Aabb>,
+    geometry: PlacementGeometry,
+}
+
+#[derive(Default)]
+struct PlacementGeometry {
+    supports: Vec<Aabb>,
+    edges: Vec<f32>,
+    intervals: Vec<(f32, f32)>,
+}
+
+fn footprint_supported_with_scratch(
+    bounds: &Aabb,
+    solids: &[Aabb],
+    scratch: &mut PlacementGeometry,
+) -> bool {
+    scratch.supports.clear();
+    scratch.supports.extend(solids.iter().filter(|solid| {
+        (bounds.min.y - solid.max.y - PLACE_GAP).abs() < 0.01
+            && solid.max.x > bounds.min.x
+            && solid.min.x < bounds.max.x
+            && solid.max.z > bounds.min.z
+            && solid.min.z < bounds.max.z
+    }).copied());
+    scratch.edges.clear();
+    scratch.edges.extend([bounds.min.x, bounds.max.x]);
+    for support in &scratch.supports {
+        scratch
+            .edges
+            .push(support.min.x.clamp(bounds.min.x, bounds.max.x));
+        scratch
+            .edges
+            .push(support.max.x.clamp(bounds.min.x, bounds.max.x));
     }
-    edges.sort_by(f32::total_cmp);
-    edges.dedup();
-    edges.windows(2).all(|edge| {
+    scratch.edges.sort_by(f32::total_cmp);
+    scratch.edges.dedup();
+    scratch.edges.windows(2).all(|edge| {
         if edge[1] - edge[0] < 0.0001 {
             return true;
         }
         let x = (edge[0] + edge[1]) * 0.5;
-        let mut intervals: Vec<_> = supports
+        scratch.intervals.clear();
+        scratch.intervals.extend(scratch.supports
             .iter()
             .filter(|solid| solid.min.x <= x && solid.max.x >= x)
-            .map(|solid| (solid.min.z, solid.max.z))
-            .collect();
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+            .map(|solid| (solid.min.z, solid.max.z)));
+        scratch
+            .intervals
+            .sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut covered = bounds.min.z;
-        for (start, end) in intervals {
+        for &(start, end) in &scratch.intervals {
             if start > covered + 0.0001 {
                 break;
             }
@@ -1516,6 +1550,8 @@ fn footprint_supported(bounds: &Aabb, solids: &[Aabb]) -> bool {
     })
 }
 
+#[cfg(test)]
+#[cfg(test)]
 fn careful_placement(
     p: &Player,
     kind: ItemKind,
@@ -1523,6 +1559,26 @@ fn careful_placement(
     held_rotation: Quat,
     solids: &[Aabb],
     bodies: &[Aabb],
+) -> Result<Vec3, &'static str> {
+    careful_placement_with_scratch(
+        p,
+        kind,
+        held_position,
+        held_rotation,
+        solids,
+        bodies,
+        &mut PlacementGeometry::default(),
+    )
+}
+
+fn careful_placement_with_scratch(
+    p: &Player,
+    kind: ItemKind,
+    held_position: Vec3,
+    held_rotation: Quat,
+    solids: &[Aabb],
+    bodies: &[Aabb],
+    scratch: &mut PlacementGeometry,
 ) -> Result<Vec3, &'static str> {
     let eye = p.eye();
     let end = eye + p.forward() * PICKUP_REACH;
@@ -1539,7 +1595,7 @@ fn careful_placement(
     }
     let position = hit + Vec3::Y * (kind.size().y * 0.5 + PLACE_GAP);
     let bounds = Aabb::from_center(position, kind.size());
-    if !footprint_supported(&bounds, solids) {
+    if !footprint_supported_with_scratch(&bounds, solids, scratch) {
         return Err("The whole base needs support. Aim farther from the edge.");
     }
     if solids
@@ -1582,6 +1638,7 @@ fn interact(
     mut pickups: Query<(Entity, &mut Pickup, &mut Transform, &mut Visibility)>,
     mut neighbors: Query<&mut Neighbor>,
     mut sound: MessageWriter<SoundCue>,
+    mut placement_scratch: Local<PlacementScratch>,
 ) {
     let ProgressState {
         mut session,
@@ -1609,23 +1666,27 @@ fn interact(
             }),
     );
     sync_loose_solids(&mut collision);
-    let mut carry_prompt = String::new();
+    let mut carry_prompt = "";
     if let Some(held) = inventory.carrying {
         if let Ok((_, mut item, mut tf, _)) = pickups.get_mut(held) {
-            let mut bodies = vec![p.aabb()];
-            bodies.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
-            let placement = careful_placement(
+            placement_scratch.bodies.clear();
+            placement_scratch.bodies.push(p.aabb());
+            placement_scratch
+                .bodies
+                .extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
+            let placement = careful_placement_with_scratch(
                 p,
                 item.kind,
                 tf.translation,
                 tf.rotation,
                 &collision.solids,
-                &bodies,
+                &placement_scratch.bodies,
+                &mut placement_scratch.geometry,
             );
             carry_prompt = if placement.is_ok() {
-                "[V] Place carefully · [Q] Drop · [G] Throw".into()
+                "[V] Place carefully · [Q] Drop · [G] Throw"
             } else {
-                "[Q] Drop · [G] Throw".into()
+                "[Q] Drop · [G] Throw"
             };
             let placing = keys.just_pressed(KeyCode::KeyV);
             let throwing = keys.just_pressed(KeyCode::KeyG);
@@ -1643,7 +1704,7 @@ fn interact(
                         tf.translation,
                         tf.rotation,
                         &collision.solids,
-                        &bodies,
+                        &placement_scratch.bodies,
                     )
                 };
                 match released {
@@ -1674,7 +1735,7 @@ fn interact(
                     }
                     Err(message) => session.tell(message),
                 }
-                session.prompt = carry_prompt;
+                session.prompt.push_str(carry_prompt);
                 return;
             }
         } else {
@@ -1848,7 +1909,7 @@ fn interact(
             }
         }
     } else {
-        session.prompt = carry_prompt;
+        session.prompt.push_str(carry_prompt);
     }
 }
 fn move_pickups(
@@ -1857,7 +1918,7 @@ fn move_pickups(
     mut pickups: Query<(Entity, &mut Pickup, &mut Transform, &Visibility)>,
     mut neighbors: Query<&mut Neighbor>,
     mut sound: MessageWriter<SoundCue>,
-    mut solids: Local<Vec<Aabb>>,
+    mut collision_scratch: Local<PickupCollisionScratch>,
 ) {
     let PickupWorld {
         time,
@@ -1876,6 +1937,7 @@ fn move_pickups(
     if dt == 0. {
         return;
     }
+    let solids = &mut collision_scratch.solids;
     solids.clear();
     solids.extend_from_slice(static_solids(&collision));
     let mut static_count = solids.len();
@@ -1909,7 +1971,7 @@ fn move_pickups(
                 tf.translation,
                 target,
                 tf.rotation,
-                &solids,
+                solids.as_slice(),
             );
             item.velocity = Vec3::ZERO;
             continue;
@@ -1936,7 +1998,7 @@ fn move_pickups(
                 position + velocity * dt,
                 half,
                 velocity,
-                &solids,
+                solids.as_slice(),
             ) {
                 glass.apply_colliders(&mut collision);
                 crate::glass::emit_break(hit, &collision, &mut neighbors, &mut sound);
@@ -1955,13 +2017,14 @@ fn move_pickups(
                 solids.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
             }
         }
-        let impact = step_loose_body(
+        let impact = step_loose_body_with_candidates(
             item.kind,
             &mut position,
             &mut rotation,
             &mut item.velocity,
             dt,
-            &solids,
+            solids.as_slice(),
+            &mut collision_scratch.candidates,
         );
         tf.translation = position;
         tf.rotation = rotation;
@@ -1991,17 +2054,40 @@ fn move_pickups(
     sync_loose_solids(&mut collision);
 }
 
+#[derive(Default)]
+struct PickupCollisionScratch {
+    solids: Vec<Aabb>,
+    candidates: Vec<Aabb>,
+}
+
+#[cfg(test)]
+#[cfg(test)]
 fn prop_overlaps(kind: ItemKind, position: Vec3, rotation: Quat, solid: &Aabb) -> bool {
+    prop_overlaps_with_half(kind, position, loose_bounds(kind, Vec3::ZERO, rotation).max, solid)
+}
+
+fn prop_overlaps_with_half(
+    kind: ItemKind,
+    position: Vec3,
+    half: Vec3,
+    solid: &Aabb,
+) -> bool {
     if kind == ItemKind::Ball {
         let nearest = position.clamp(solid.min, solid.max);
         position.distance_squared(nearest) < (kind.size().x * 0.5).powi(2)
     } else {
-        loose_bounds(kind, position, rotation).overlaps(solid)
+        Aabb {
+            min: position - half,
+            max: position + half,
+        }
+        .overlaps(solid)
     }
 }
 
 /// Return the strongest normal impact speed for sound/hearing. Substeps and
 /// independent axes let a bottle slide along a wall and a ball rebound off it.
+#[cfg(test)]
+#[cfg(test)]
 fn step_loose_body(
     kind: ItemKind,
     position: &mut Vec3,
@@ -2010,22 +2096,81 @@ fn step_loose_body(
     dt: f32,
     solids: &[Aabb],
 ) -> f32 {
+    step_loose_body_inner(kind, position, rotation, velocity, dt, solids, None)
+}
+
+fn step_loose_body_with_candidates(
+    kind: ItemKind,
+    position: &mut Vec3,
+    rotation: &mut Quat,
+    velocity: &mut Vec3,
+    dt: f32,
+    solids: &[Aabb],
+    candidates: &mut Vec<Aabb>,
+) -> f32 {
+    step_loose_body_inner(
+        kind,
+        position,
+        rotation,
+        velocity,
+        dt,
+        solids,
+        Some(candidates),
+    )
+}
+
+fn step_loose_body_inner(
+    kind: ItemKind,
+    position: &mut Vec3,
+    rotation: &mut Quat,
+    velocity: &mut Vec3,
+    dt: f32,
+    solids: &[Aabb],
+    mut candidate_buffer: Option<&mut Vec<Aabb>>,
+) -> f32 {
     let dt = crate::player::bounded_dt(dt);
     if dt == 0. || !position.is_finite() || !velocity.is_finite() {
         return 0.;
     }
-    let supported = solids
+    let half = loose_bounds(kind, Vec3::ZERO, *rotation).max;
+    let support_bounds = swept_prop_bounds(
+        *position - Vec3::Y * 0.012,
+        *position - Vec3::Y * 0.012,
+        half,
+    );
+    let support_candidates = if let Some(buffer) = candidate_buffer.as_deref_mut() {
+        collect_prop_candidates(solids, support_bounds, buffer)
+    } else {
+        solids
+    };
+    let supported = support_candidates
         .iter()
-        .any(|solid| prop_overlaps(kind, *position - Vec3::Y * 0.012, *rotation, solid));
+        .any(|solid| prop_overlaps_with_half(
+            kind,
+            *position - Vec3::Y * 0.012,
+            half,
+            solid,
+        ));
     if supported && velocity.length_squared() < 0.0004 {
         *velocity = Vec3::ZERO;
         return 0.;
     }
     velocity.y -= 20. * dt;
+    let end = *position + *velocity * dt;
+    // Rotating watering cans can widen their horizontal AABB after translation.
+    // Enclose every yaw orientation in the candidate query, while the narrow
+    // phase continues using the exact current extents.
+    let horizontal_radius = half.x.hypot(half.z);
+    let query_half = Vec3::new(horizontal_radius, half.y, horizontal_radius);
+    let swept = swept_prop_bounds(*position, end, query_half);
+    let solids = if let Some(buffer) = candidate_buffer.as_deref_mut() {
+        collect_prop_candidates(solids, swept, buffer)
+    } else {
+        solids
+    };
     let min_extent = kind.size().min_element() * 0.4;
     let steps = ((velocity.length() * dt / min_extent).ceil() as usize).clamp(1, 1024);
     let tick = dt / steps as f32;
-    let half = loose_bounds(kind, Vec3::ZERO, *rotation).max;
     let mut strongest: f32 = 0.;
     let mut grounded = supported;
     for _ in 0..steps {
@@ -2038,7 +2183,7 @@ fn step_loose_body(
             next[axis] += amount;
             let mut hit = false;
             for solid in solids {
-                if !prop_overlaps(kind, next, *rotation, solid) {
+                if !prop_overlaps_with_half(kind, next, half, solid) {
                     continue;
                 }
                 let extent = if kind == ItemKind::Ball {
@@ -2084,13 +2229,37 @@ fn step_loose_body(
     }
     let spin = kind.spin() * velocity.length().min(10.) * 0.18 * dt;
     let next_rotation = *rotation * Quat::from_scaled_axis(spin);
+    let rotated_half = loose_bounds(kind, Vec3::ZERO, next_rotation).max;
     if !solids
         .iter()
-        .any(|solid| prop_overlaps(kind, *position, next_rotation, solid))
+        .any(|solid| prop_overlaps_with_half(kind, *position, rotated_half, solid))
     {
         *rotation = next_rotation;
     }
     strongest
+}
+
+fn swept_prop_bounds(from: Vec3, to: Vec3, half: Vec3) -> Aabb {
+    let margin = Vec3::splat(0.002);
+    Aabb {
+        min: from.min(to) - half - margin,
+        max: from.max(to) + half + margin,
+    }
+}
+
+fn collect_prop_candidates<'a>(
+    colliders: &[Aabb],
+    bounds: Aabb,
+    candidates: &'a mut Vec<Aabb>,
+) -> &'a [Aabb] {
+    candidates.clear();
+    candidates.extend(
+        colliders
+            .iter()
+            .filter(|collider| collider.overlaps(&bounds))
+            .copied(),
+    );
+    candidates.as_slice()
 }
 
 type PlacementPreviewFilter = (With<PlacementPreview>, Without<Pickup>);
@@ -2103,6 +2272,7 @@ fn update_placement_preview(
     neighbors: Query<&Neighbor>,
     pickups: Query<(Entity, &Pickup, &Transform, &Visibility), Without<PlacementPreview>>,
     mut previews: Query<(&mut Transform, &mut Visibility), PlacementPreviewFilter>,
+    mut placement_scratch: Local<PlacementScratch>,
 ) {
     for (mut transform, mut visibility) in &mut previews {
         *visibility = Visibility::Hidden;
@@ -2115,15 +2285,19 @@ fn update_placement_preview(
         let Ok((_, item, held_transform, _)) = pickups.get(held) else {
             continue;
         };
-        let mut bodies = vec![player.aabb()];
-        bodies.extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
-        if let Ok(position) = careful_placement(
+        placement_scratch.bodies.clear();
+        placement_scratch.bodies.push(player.aabb());
+        placement_scratch
+            .bodies
+            .extend(neighbors.iter().map(|neighbor| neighbor.body.aabb()));
+        if let Ok(position) = careful_placement_with_scratch(
             player,
             item.kind,
             held_transform.translation,
             held_transform.rotation,
             &collision.solids,
-            &bodies,
+            &placement_scratch.bodies,
+            &mut placement_scratch.geometry,
         ) {
             *transform = Transform::from_translation(position).with_scale(item.kind.size());
             *visibility = Visibility::Inherited;

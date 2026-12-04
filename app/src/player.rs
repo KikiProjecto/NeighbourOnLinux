@@ -18,6 +18,10 @@ const LOOK_SENSITIVITY: f32 = 0.0025;
 const COYOTE_TIME: f32 = 0.10;
 const JUMP_BUFFER_TIME: f32 = 0.12;
 const MAX_DT: f32 = 0.10;
+const COLLISION_SUBSTEP_DISTANCE: f32 = 0.2;
+const MAX_COLLISION_SUBSTEPS: usize = 64;
+const MAX_COLLISION_DISTANCE: f32 = COLLISION_SUBSTEP_DISTANCE * MAX_COLLISION_SUBSTEPS as f32;
+pub(crate) const MAX_PITCH: f32 = 1.45;
 
 pub struct MoveInput {
     pub forward: f32,
@@ -127,14 +131,48 @@ impl Player {
         descent_limit: Option<f32>,
         wind: Vec3,
     ) {
+        self.step_with_wind_inner(dt, input, colliders, descent_limit, wind, None);
+    }
+
+    /// Production movement reuses a caller-owned buffer for the colliders near
+    /// this tick's conservative swept body bounds. The slice-based public
+    /// method above remains useful for small standalone simulations.
+    pub(crate) fn step_with_wind_broadphase(
+        &mut self,
+        dt: f32,
+        input: &MoveInput,
+        colliders: &[Aabb],
+        descent_limit: Option<f32>,
+        wind: Vec3,
+        candidates: &mut Vec<Aabb>,
+    ) {
+        self.step_with_wind_inner(
+            dt,
+            input,
+            colliders,
+            descent_limit,
+            wind,
+            Some(candidates),
+        );
+    }
+
+    fn step_with_wind_inner(
+        &mut self,
+        dt: f32,
+        input: &MoveInput,
+        colliders: &[Aabb],
+        descent_limit: Option<f32>,
+        wind: Vec3,
+        mut candidate_buffer: Option<&mut Vec<Aabb>>,
+    ) {
         self.events = StepEvents::default();
         let dt = bounded_dt(dt);
         if dt == 0.0 {
             return;
         }
         self.yaw -= finite_or_zero(input.look.x) * LOOK_SENSITIVITY;
-        self.pitch =
-            (self.pitch - finite_or_zero(input.look.y) * LOOK_SENSITIVITY).clamp(-1.45, 1.45);
+        self.pitch = (self.pitch - finite_or_zero(input.look.y) * LOOK_SENSITIVITY)
+            .clamp(-MAX_PITCH, MAX_PITCH);
 
         self.jump_buffer = if input.jump && !self.jump_held {
             JUMP_BUFFER_TIME
@@ -150,8 +188,19 @@ impl Player {
         // A low ceiling must not allow standing up through solid geometry.
         let was_crouching = self.crouching;
         self.crouching = input.crouch;
-        if was_crouching && !input.crouch && colliders.iter().any(|c| self.aabb().overlaps(c)) {
-            self.crouching = true;
+        if was_crouching && !input.crouch {
+            let stand_clearance = if let Some(buffer) = candidate_buffer.as_deref_mut() {
+                let bounds = swept_body_bounds(self.pos, Vec3::ZERO, STAND_HEIGHT, 0.);
+                collect_collision_candidates(colliders, bounds, buffer)
+            } else {
+                colliders
+            };
+            if stand_clearance
+                .iter()
+                .any(|collider| self.aabb().overlaps(collider))
+            {
+                self.crouching = true;
+            }
         }
 
         let mut wish = self.forward_flat() * finite_or_zero(input.forward).clamp(-1.0, 1.0)
@@ -190,8 +239,21 @@ impl Player {
         let was_grounded = self.on_ground;
         let landing_speed = (-self.vel.y).max(0.);
         self.on_ground = false;
-        self.move_horizontal(Vec3::new(self.vel.x * dt, 0.0, self.vel.z * dt), colliders);
-        self.move_vertical(self.vel.y * dt, colliders);
+        let horizontal = bounded_horizontal_delta(Vec3::new(
+            self.vel.x * dt,
+            0.0,
+            self.vel.z * dt,
+        ));
+        let vertical = bounded_vertical_delta(self.vel.y * dt);
+        let movement = horizontal + Vec3::Y * vertical;
+        let colliders = if let Some(buffer) = candidate_buffer.as_deref_mut() {
+            let bounds = swept_body_bounds(self.pos, movement, STAND_HEIGHT, STEP_HEIGHT);
+            collect_collision_candidates(colliders, bounds, buffer)
+        } else {
+            colliders
+        };
+        self.move_horizontal_with_step(horizontal, colliders, STEP_HEIGHT);
+        self.move_vertical(vertical, colliders);
         // Landing can happen during this tick, after the initial jump check.
         if self.on_ground {
             if !was_grounded {
@@ -220,16 +282,36 @@ impl Player {
         if !delta.is_finite() || !step_height.is_finite() {
             return;
         }
-        self.move_horizontal_with_step(Vec3::new(delta.x, 0.0, delta.z), colliders, step_height);
+        let horizontal = bounded_horizontal_delta(Vec3::new(delta.x, 0.0, delta.z));
+        let vertical = bounded_vertical_delta(delta.y);
+        self.move_horizontal_with_step(horizontal, colliders, step_height);
         self.on_ground = false;
-        self.move_vertical(delta.y, colliders);
+        self.move_vertical(vertical, colliders);
     }
 
-    fn move_horizontal(&mut self, delta: Vec3, colliders: &[Aabb]) {
-        self.move_horizontal_with_step(delta, colliders, STEP_HEIGHT);
+    /// Bounded collision-query variant for fixed-step actor movement.
+    pub(crate) fn translate_with_broadphase(
+        &mut self,
+        delta: Vec3,
+        colliders: &[Aabb],
+        step_height: f32,
+        candidates: &mut Vec<Aabb>,
+    ) {
+        if !delta.is_finite() || !step_height.is_finite() {
+            return;
+        }
+        let horizontal = bounded_horizontal_delta(Vec3::new(delta.x, 0.0, delta.z));
+        let vertical = bounded_vertical_delta(delta.y);
+        let movement = horizontal + Vec3::Y * vertical;
+        let bounds = swept_body_bounds(self.pos, movement, self.height(), step_height);
+        let colliders = collect_collision_candidates(colliders, bounds, candidates);
+        self.move_horizontal_with_step(horizontal, colliders, step_height);
+        self.on_ground = false;
+        self.move_vertical(vertical, colliders);
     }
 
     fn move_horizontal_with_step(&mut self, delta: Vec3, colliders: &[Aabb], step_height: f32) {
+        let delta = bounded_horizontal_delta(delta);
         let steps = collision_substeps(delta);
         let delta = delta / steps as f32;
         for _ in 0..steps {
@@ -291,6 +373,7 @@ impl Player {
     }
 
     fn move_vertical(&mut self, dy: f32, colliders: &[Aabb]) {
+        let dy = bounded_vertical_delta(dy);
         let steps = collision_substeps(Vec3::new(0.0, dy, 0.0));
         let dy = dy / steps as f32;
         for _ in 0..steps {
@@ -325,7 +408,57 @@ fn finite_or_zero(value: f32) -> f32 {
 }
 
 fn collision_substeps(delta: Vec3) -> usize {
-    ((delta.length() / 0.2).ceil() as usize).max(1)
+    ((delta.length() / COLLISION_SUBSTEP_DISTANCE).ceil() as usize)
+        .clamp(1, MAX_COLLISION_SUBSTEPS)
+}
+
+fn bounded_horizontal_delta(delta: Vec3) -> Vec3 {
+    let horizontal = Vec2::new(delta.x, delta.z);
+    let scale = horizontal.abs().max_element();
+    if scale > MAX_COLLISION_DISTANCE {
+        let scaled = horizontal / scale;
+        let direction = scaled / scaled.length();
+        let bounded = direction * MAX_COLLISION_DISTANCE;
+        Vec3::new(bounded.x, 0.0, bounded.y)
+    } else {
+        Vec3::new(horizontal.x, 0.0, horizontal.y)
+    }
+}
+
+fn bounded_vertical_delta(delta: f32) -> f32 {
+    delta.clamp(-MAX_COLLISION_DISTANCE, MAX_COLLISION_DISTANCE)
+}
+
+fn swept_body_bounds(position: Vec3, movement: Vec3, height: f32, step_height: f32) -> Aabb {
+    let end = position + movement;
+    let horizontal_margin = PLAYER_HALF_WIDTH + 0.002;
+    Aabb {
+        min: Vec3::new(
+            position.x.min(end.x) - horizontal_margin,
+            position.y.min(end.y) - 0.002,
+            position.z.min(end.z) - horizontal_margin,
+        ),
+        max: Vec3::new(
+            position.x.max(end.x) + horizontal_margin,
+            position.y.max(end.y) + height + step_height + 0.002,
+            position.z.max(end.z) + horizontal_margin,
+        ),
+    }
+}
+
+fn collect_collision_candidates<'a>(
+    colliders: &[Aabb],
+    bounds: Aabb,
+    candidates: &'a mut Vec<Aabb>,
+) -> &'a [Aabb] {
+    candidates.clear();
+    candidates.extend(
+        colliders
+            .iter()
+            .filter(|collider| collider.overlaps(&bounds))
+            .copied(),
+    );
+    candidates.as_slice()
 }
 
 fn approach(current: f32, target: f32, max_delta: f32) -> f32 {
