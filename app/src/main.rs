@@ -231,6 +231,9 @@ fn main() -> AppExit {
     if profiling {
         app.add_plugins(performance::EncounterProfilePlugin);
     }
+    if std::env::var("NEIGHBOR_FRAME_PACING").is_ok_and(|value| value == "1") {
+        app.add_plugins(performance::FramePacingDiagnosticsPlugin);
+    }
     app.run()
 }
 

@@ -30,23 +30,47 @@ impl RenderReadiness {
     pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
 }
 #[derive(Resource, Default)]
 struct CaptureStatus {
     frame: u32,
+    ready_frames: u32,
     requested: bool,
     started: Option<Instant>,
 }
 pub struct CapturePlugin;
 impl Plugin for CapturePlugin {
     fn build(&self, app: &mut App) {
+        let (monitor_pipelines, monitor_frames) = {
+            let options = app.world().resource::<LaunchOptions>();
+            (
+                options.screenshot.is_some()
+                    || options.frames.is_some()
+                    || options.profile_encounter.is_some(),
+                options.screenshot.is_some() || options.frames.is_some(),
+            )
+        };
+        if !monitor_frames && !monitor_pipelines {
+            return;
+        }
         let readiness = RenderReadiness::default();
-        app.insert_resource(readiness.clone())
-            .init_resource::<CaptureStatus>()
-            .add_systems(Update, capture_or_exit);
-        app.sub_app_mut(RenderApp)
-            .insert_resource(readiness)
-            .add_systems(Render, publish_readiness.after(RenderSystems::Render));
+
+        // The early return above leaves ordinary play without diagnostic
+        // resources, per-frame bookkeeping, or render-cache scans.
+        app.insert_resource(readiness.clone());
+        if monitor_frames {
+            app.init_resource::<CaptureStatus>()
+                .add_systems(Update, capture_or_exit);
+        }
+        if monitor_pipelines {
+            app.sub_app_mut(RenderApp)
+                .insert_resource(readiness)
+                .add_systems(Render, publish_readiness.after(RenderSystems::Render));
+        }
     }
 }
 fn capture_or_exit(
@@ -59,9 +83,15 @@ fn capture_or_exit(
 ) {
     status.frame += 1;
     let started = *status.started.get_or_insert_with(Instant::now);
+    if readiness.has_failed() {
+        error!("A GPU pipeline failed during diagnostic capture");
+        exit.write(AppExit::error());
+        return;
+    }
     if let Some(path) = &options.screenshot {
-        if readiness.failed.load(Ordering::Acquire) {
-            error!("A GPU pipeline failed while preparing screenshot");
+        // Check the deadline before the missing-target retry path below.
+        if started.elapsed() > Duration::from_secs(120) {
+            error!("Screenshot capture timed out");
             exit.write(AppExit::error());
             return;
         }
@@ -92,12 +122,16 @@ fn capture_or_exit(
                 },
             );
         }
-        if started.elapsed() > Duration::from_secs(120) {
-            error!("Screenshot capture timed out");
+    } else if let Some(limit) = options.frames {
+        if readiness.is_ready() {
+            status.ready_frames = status.ready_frames.saturating_add(1);
+            if status.ready_frames >= limit {
+                exit.write(AppExit::Success);
+            }
+        } else if started.elapsed() > Duration::from_secs(120) {
+            error!("Frame run timed out waiting for GPU pipelines");
             exit.write(AppExit::error());
         }
-    } else if options.frames.is_some_and(|limit| status.frame >= limit) {
-        exit.write(AppExit::Success);
     }
 }
 
@@ -107,6 +141,7 @@ fn publish_readiness(
     cache: Res<PipelineCache>,
     readiness: Res<RenderReadiness>,
     mut settled: Local<(usize, u32)>,
+    mut failure_logged: Local<bool>,
 ) {
     let mut count = 0;
     let mut all_ready = true;
@@ -122,7 +157,9 @@ fn publish_readiness(
             CachedPipelineState::Err(error) => {
                 failed = true;
                 all_ready = false;
-                error!("GPU shader compilation failed: {error}");
+                if !*failure_logged {
+                    error!("GPU shader compilation failed: {error}");
+                }
             }
             _ => all_ready = false,
         }
@@ -137,6 +174,7 @@ fn publish_readiness(
         settled.1 = 0;
     }
     settled.0 = count;
+    *failure_logged = failed;
     readiness.ready.store(settled.1 >= 4, Ordering::Release);
     readiness.failed.store(failed, Ordering::Release);
 }
