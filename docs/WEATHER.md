@@ -56,10 +56,19 @@ bounded to 24 voices and eight new voices per frame, with priority and expiry
 even when no output device is available. These are synthesized sounds and
 spatial emitters, not a full room-acoustics or HRTF simulation.
 
-Weather also masks ordinary noises in Neighbor hearing. A salient glass break
-can still prompt investigation, and a fresh loud distraction retains priority
-over a quiet continuous tap. Music adds overcast, rain and storm themes below
-threat, outcome, underground and machinery priorities. See [MUSIC.md](MUSIC.md).
+Weather masks ordinary noises at the **Neighbor's ear position**. The outdoor
+mask is `0.6 × rain + 0.15 × wind`, bounded to 0–0.75. Current solid ceilings and
+the shared decorative/sloped roof cache reduce that mask to 20% under cover;
+standing above a roof remains exposed. Standalone systems without the roof
+cache use the solid-ceiling check. These are original gameplay tuning values,
+not an acoustic simulation or values copied from a reference game.
+
+The mask receives no player coordinates, mixer volumes or voice-playback state,
+and supplies no investigation target. Only valid sight/noise events do that.
+A salient glass break can still prompt investigation, walls still attenuate
+sound, and a fresh loud distraction retains priority over a quiet continuous
+tap. Music adds overcast, rain and storm themes below threat, outcome,
+underground and machinery priorities. See [MUSIC.md](MUSIC.md).
 
 All weather meshes, materials and effect entities are allocated at startup:
 four shared meshes, eleven materials, and 471 pooled parts at normal settings
