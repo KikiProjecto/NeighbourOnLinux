@@ -167,14 +167,25 @@ fn light_the_world(
                 .is_some_and(|options| options.reduced_motion);
         sample = weathered_sky(sample, weather, flash_allowed);
     }
-    clear.0 = sample.sky;
-    ambient.color = sample.ambient;
+    if clear.0 != sample.sky {
+        clear.0 = sample.sky;
+    }
+    if ambient.color != sample.ambient {
+        ambient.color = sample.ambient;
+    }
+    // Finish's later lighting pass applies an interior/underground multiplier;
+    // always restore this base first, including while the session is paused.
     ambient.brightness = sample.brightness + (100. - sample.brightness) * underground;
     for (mut light, mut transform) in &mut lights {
-        light.color = sample.light;
+        if light.color != sample.light {
+            light.color = sample.light;
+        }
+        // finish_lighting scales this value after this system. Restore the base
+        // every frame so that adjustment cannot compound on a stationary clock.
         light.illuminance = sample.lux * (1. - underground * 0.98);
-        *transform =
-            Transform::from_translation(sample.direction * 60.).looking_at(Vec3::ZERO, Vec3::Y);
+        let pose = Transform::from_translation(sample.direction * 60.)
+            .looking_at(Vec3::ZERO, Vec3::Y);
+        transform.set_if_neq(pose);
     }
     for mut exposure in &mut exposures {
         let ev100 = 9.7 - underground * 1.7;
@@ -188,26 +199,35 @@ fn light_the_world(
             CelestialBody::Moon => 0.86,
             CelestialBody::Star => 0.62,
         };
-        *visible = if night && cloud_cover < cloud_limit {
+        visible.set_if_neq(if night && cloud_cover < cloud_limit {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
         if matches!(body, CelestialBody::Moon) {
             let angle = (clock.hour - 18.) / 24. * std::f32::consts::TAU;
-            transform.translation =
-                Vec3::new(-angle.cos() * 58., angle.sin().abs() * 45. + 8., -55.);
+            let translation = Vec3::new(-angle.cos() * 58., angle.sin().abs() * 45. + 8., -55.);
+            if transform.translation != translation {
+                transform.translation = translation;
+            }
         }
     }
     for mut fog in &mut fogs {
-        fog.color = sample
+        let color = sample
             .fog
             .mix(&Color::srgb(0.025, 0.035, 0.039), underground);
-        fog.falloff = FogFalloff::Linear {
-            start: (45. - cloud_cover * 12. - rain * 14. - tornado * 6.) * (1. - underground)
-                + 13. * underground,
-            end: (210. - cloud_cover * 25. - rain * 65. - tornado * 15.) * (1. - underground)
-                + 29. * underground,
+        if fog.color != color {
+            fog.color = color;
+        }
+        let start = (45. - cloud_cover * 12. - rain * 14. - tornado * 6.) * (1. - underground)
+            + 13. * underground;
+        let end = (210. - cloud_cover * 25. - rain * 65. - tornado * 15.) * (1. - underground)
+            + 29. * underground;
+        if !matches!(&fog.falloff,
+            FogFalloff::Linear { start: current_start, end: current_end }
+                if *current_start == start && *current_end == end)
+        {
+            fog.falloff = FogFalloff::Linear { start, end };
         };
     }
 }

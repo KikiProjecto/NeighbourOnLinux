@@ -125,6 +125,7 @@ struct Practical {
     owner: Entity,
     lumens: f32,
     amount: f32,
+    shadow_capable: bool,
 }
 
 fn prepare_lighting(
@@ -142,8 +143,8 @@ fn prepare_lighting(
         sun.shadow_normal_bias = 0.6;
         sun.shadow_depth_bias = 0.018;
     }
-    // These supplement the authored, switchable bulbs. Both follow the same
-    // fixture's switch; only these two practicals spend point-shadow cubemaps.
+    // These supplement the authored, switchable bulbs. The key practical keeps
+    // its shadows whenever it contributes visible light; the bounce stays fill-only.
     for (anchor, lumens, range, bounce, bounce_lumens, label) in [
         (
             Vec3::new(3.4, FLOOR_Y + STOREY + 2.95, -7.4),
@@ -168,6 +169,8 @@ fn prepare_lighting(
             continue;
         };
         let amount = u8::from(prop.active) as f32;
+        let shadow_capable = !options.low_graphics;
+        let shadows_enabled = shadow_capable && amount > 0.01;
         let key = commands
             .spawn((
                 Name::new(label),
@@ -176,8 +179,8 @@ fn prepare_lighting(
                     intensity: lumens * amount,
                     range,
                     radius: 0.24,
-                    shadow_maps_enabled: !options.low_graphics,
-                    contact_shadows_enabled: !options.low_graphics,
+                    shadow_maps_enabled: shadows_enabled,
+                    contact_shadows_enabled: shadows_enabled,
                     shadow_depth_bias: 0.04,
                     shadow_normal_bias: 0.45,
                     ..default()
@@ -186,6 +189,7 @@ fn prepare_lighting(
                     owner,
                     lumens,
                     amount,
+                    shadow_capable,
                 },
                 Transform::from_xyz(0., -0.3, 0.),
             ))
@@ -205,6 +209,7 @@ fn prepare_lighting(
                     owner,
                     lumens: bounce_lumens,
                     amount,
+                    shadow_capable: false,
                 },
                 Transform::from_translation(bounce),
             ))
@@ -227,7 +232,22 @@ fn light_practicals(
         let target = props
             .get(practical.owner)
             .map_or(0., |prop| u8::from(prop.active) as f32);
-        practical.amount += (target - practical.amount) * blend;
+        let amount = practical.amount + (target - practical.amount) * blend;
+        // Wake the shadow cubemap before a fade-in. Keep it through fade-out
+        // until output falls below one lumen, preserving shadows at visible
+        // intensity. Fill-only bounce lights never cast.
+        if practical.shadow_capable {
+            let shadows_enabled = target > 0.01 || practical.lumens * amount > 1.;
+            if light.shadow_maps_enabled != shadows_enabled {
+                light.shadow_maps_enabled = shadows_enabled;
+            }
+            if light.contact_shadows_enabled != shadows_enabled {
+                light.contact_shadows_enabled = shadows_enabled;
+            }
+        }
+        if practical.amount != amount {
+            practical.amount = amount;
+        }
         let intensity = practical.lumens * practical.amount;
         if light.intensity != intensity {
             light.intensity = intensity;
@@ -503,13 +523,16 @@ fn update_wetness(
     }
     // Three shared states with hysteresis prevent tiny weather changes from
     // swapping thousands of handles. No material/image assets are made here.
-    wetness.level = match wetness.level {
+    let level = match wetness.level {
         0 if wetness.amount > 0.24 => 1,
         1 if wetness.amount < 0.16 => 0,
         1 if wetness.amount > 0.68 => 2,
         2 if wetness.amount < 0.56 => 1,
         level => level,
     };
+    if wetness.level != level {
+        wetness.level = level;
+    }
 }
 
 fn apply_wetness(
