@@ -18,6 +18,7 @@ pub struct NeighborhoodPlugin;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GameSet {
     Setup,
+    InputIsolation,
     Controls,
     Simulation,
     Interact,
@@ -44,6 +45,13 @@ struct InteractionPlugin;
 impl Plugin for InteractionPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UseInput>()
+            .add_systems(
+                PreUpdate,
+                isolate_diagnostic_input
+                    .after(bevy::input::InputSystems)
+                    .before(GameSet::Controls)
+                    .in_set(GameSet::InputIsolation),
+            )
             .configure_sets(
                 Update,
                 (
@@ -77,6 +85,18 @@ impl Plugin for InteractionPlugin {
 pub(crate) fn install_interactions(app: &mut App) {
     if !app.is_plugin_added::<InteractionPlugin>() {
         app.add_plugins(InteractionPlugin);
+    }
+}
+
+fn isolate_diagnostic_input(
+    options: Option<Res<LaunchOptions>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+) {
+    if options.is_some_and(|options| !options.interactive()) {
+        // Keep prompt/animation systems running, but discard desktop input
+        // before any interaction stage. Profile replay injects its own retry
+        // after this set, so authored input remains available to restart.
+        keys.reset_all();
     }
 }
 
@@ -232,6 +252,7 @@ struct StealthWorld<'w> {
     collision: Res<'w, CollisionWorld>,
     input: Res<'w, PlayerInput>,
     weather: Option<Res<'w, crate::weather::WeatherState>>,
+    weather_shelter: Option<Res<'w, crate::weather::WeatherShelter>>,
 }
 #[derive(SystemParam)]
 struct MovementState<'w> {
@@ -520,7 +541,7 @@ fn setup(
         bevy::camera::Exposure::default(),
         bevy::camera::ShadowLodOrigin,
         Projection::Perspective(PerspectiveProjection {
-            fov: if options.overview { 60_f32 } else { 75_f32 }.to_radians(),
+            fov: camera_fov(&options),
             ..default()
         }),
         DistanceFog {
@@ -1280,6 +1301,7 @@ fn move_neighbor(
         collision,
         input,
         weather,
+        weather_shelter,
     } = world;
     if session.paused
         || session.in_scene
@@ -1291,14 +1313,10 @@ fn move_neighbor(
     let (Ok(p), Ok(mut n)) = (players.single(), neighbors.single_mut()) else {
         return;
     };
-    let mask = weather
-        .as_ref()
-        .map_or(0., |weather| weather.rain * 0.6 + weather.wind * 0.15);
-    n.set_hearing_mask(if mask.is_finite() {
-        mask.clamp(0., 1.)
-    } else {
-        0.
+    let mask = weather.as_ref().map_or(0., |weather| {
+        weather.hearing_mask_at(n.body.eye(), &collision.solids, weather_shelter.as_deref())
     });
+    n.set_hearing_mask(mask);
     let dt = time.delta_secs();
     *noise_in -= dt;
     if input.run && p.vel.xz().length() > 2. && p.on_ground && *noise_in <= 0. {
@@ -2413,6 +2431,9 @@ pub(crate) fn rebuild_static_collisions(
     collision.solids.clear();
     collision.sight_transmitting.clear();
     collision.solids.extend_from_slice(&plan.colliders);
+    collision
+        .sight_transmitting
+        .extend_from_slice(&plan.sight_transmitting);
     if !progress.basement_open {
         collision.solids.push(basement_collider());
     }
@@ -2479,6 +2500,17 @@ fn ladder_controls(
             sound.write(SoundCue::Door);
         }
     }
+}
+
+pub(crate) fn camera_fov(options: &LaunchOptions) -> f32 {
+    // The equipment inspection includes the real camera-relative hand rig.
+    // Keep its gameplay framing so the open canopy and lighter fit on screen.
+    if options.overview && !matches!(options.inspect, Some(Inspection::Equipment)) {
+        60_f32
+    } else {
+        75_f32
+    }
+    .to_radians()
 }
 
 fn inspection_view(view: Inspection) -> (Vec3, Vec3) {
@@ -2613,6 +2645,7 @@ mod tests {
 
     fn loose_app(solids: &[Aabb]) -> (App, Entity) {
         let mut app = App::new();
+        install_interactions(&mut app);
         app.init_resource::<Session>()
             .init_resource::<Inventory>()
             .init_resource::<PuzzleProgress>()
@@ -2623,7 +2656,7 @@ mod tests {
                 ..default()
             })
             .add_message::<SoundCue>()
-            .add_systems(Update, interact);
+            .add_systems(Update, interact.in_set(InteractionSet::Core));
         let player = app.world_mut().spawn(Player::new(Vec3::ZERO)).id();
         (app, player)
     }
@@ -2663,6 +2696,218 @@ mod tests {
 
     fn flat_floor() -> Aabb {
         Aabb::from_center(Vec3::new(0., -0.25, 0.), Vec3::new(10., 0.5, 10.))
+    }
+
+    fn object_input_app(options: LaunchOptions) -> (App, Entity) {
+        let (mut app, player) = loose_app(&[flat_floor()]);
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(options)
+            .insert_resource(Art::test_fixture())
+            .init_resource::<HousePlan>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Font>>()
+            .add_message::<AppExit>()
+            .add_systems(
+                Startup,
+                (|mut commands: Commands, art: Res<Art>, plan: Res<HousePlan>| {
+                    let lamp = Piece {
+                        name: "Lamp shade",
+                        transform: Transform::from_xyz(80., 1.65, 0.),
+                        paint: Paint::Cream,
+                        shape: Shape::Box,
+                    };
+                    crate::props::spawn_piece(&mut commands, &art, &lamp, 0);
+                    let panel = plan
+                        .pieces
+                        .iter()
+                        .find(|piece| piece.name == "Hidden service panel")
+                        .unwrap();
+                    art.spawn(&mut commands, panel);
+                })
+                .in_set(GameSet::Setup),
+            )
+            .add_systems(Update, restart.after(interact).in_set(InteractionSet::Core))
+            .add_plugins((
+                crate::basement::BasementPlugin,
+                crate::props::PropsPlugin,
+                crate::secrets::SecretsPlugin,
+            ));
+        app.world_mut().spawn(Neighbor::default());
+        app.update();
+        (app, player)
+    }
+
+    #[test]
+    fn diagnostic_keys_cannot_pick_up_release_use_fixtures_basement_or_secrets() {
+        for mode in 0..7 {
+            let interactive = mode == 6;
+            let mut options = LaunchOptions {
+                controls: true,
+                showcase: true,
+                ..default()
+            };
+            match mode {
+                0 => options.screenshot = Some("diagnostic.png".into()),
+                1 => options.frames = Some(180),
+                2 => options.inspect = Some(Inspection::Kitchen),
+                3 => options.profile_encounter = Some("diagnostic.csv".into()),
+                4 => options.overview = true,
+                5 => options.menu_preview = true,
+                _ => {}
+            }
+            let (mut app, player) = object_input_app(options);
+            let item = loose_item(&mut app, ItemKind::Bottle, Vec3::new(0., 1.65, -1.1), false);
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                for key in [
+                    KeyCode::KeyE,
+                    KeyCode::KeyF,
+                    KeyCode::KeyH,
+                    KeyCode::KeyR,
+                    KeyCode::Tab,
+                ] {
+                    keys.press(key);
+                }
+                keys.press(KeyCode::ControlLeft);
+                keys.release(KeyCode::ControlLeft);
+            }
+            app.update();
+            if !interactive {
+                let keys = app.world().resource::<ButtonInput<KeyCode>>();
+                assert!(keys.get_pressed().next().is_none());
+                assert!(keys.get_just_pressed().next().is_none());
+                assert!(keys.get_just_released().next().is_none());
+            }
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+            assert_eq!(app.world().get::<Pickup>(item).unwrap().held, interactive);
+            assert_eq!(
+                app.world().resource::<Inventory>().carrying,
+                interactive.then_some(item)
+            );
+            assert_eq!(app.world().resource::<UseInput>().0, interactive);
+            assert!(app.world().resource::<Session>().prompt.contains("Pick up"));
+            if !interactive {
+                app.world_mut().get_mut::<Pickup>(item).unwrap().held = true;
+                app.world_mut().resource_mut::<Inventory>().carrying = Some(item);
+                aim(
+                    &mut app.world_mut().get_mut::<Player>(player).unwrap(),
+                    Vec3::new(0., 0., -1.5),
+                );
+                let before = *app.world().get::<Transform>(item).unwrap();
+                let notice = app.world().resource::<Session>().notice.clone();
+                for key in [KeyCode::KeyQ, KeyCode::KeyG, KeyCode::KeyV] {
+                    press(&mut app, key);
+                    assert_eq!(app.world().resource::<Inventory>().carrying, Some(item));
+                    assert!(app.world().get::<Pickup>(item).unwrap().held);
+                    assert_eq!(
+                        app.world().get::<Pickup>(item).unwrap().velocity,
+                        Vec3::ZERO
+                    );
+                    assert_eq!(*app.world().get::<Transform>(item).unwrap(), before);
+                    assert_eq!(app.world().resource::<Session>().notice, notice);
+                }
+            }
+            app.world_mut().despawn(item);
+            app.world_mut().resource_mut::<Inventory>().carrying = None;
+
+            let target = TRAIN_SWITCH + Vec3::Z * 0.7;
+            interact_at(&mut app, target - Vec3::Y * 1.65 + Vec3::Z * 1.5, target);
+            assert_eq!(
+                app.world().resource::<PuzzleProgress>().train_running,
+                interactive
+            );
+            assert!(app.world().resource::<Session>().prompt.contains("trolley"));
+
+            let target = Vec3::new(80., 1.65, 0.12);
+            interact_at(&mut app, target - Vec3::Y * 1.65 + Vec3::Z * 1.5, target);
+            let mut props = app.world_mut().query::<&crate::props::InteractiveProp>();
+            assert_eq!(props.single(app.world()).unwrap().active, !interactive);
+            assert!(app.world().resource::<Session>().prompt.contains("lamp"));
+
+            app.world_mut()
+                .resource_mut::<PuzzleProgress>()
+                .basement_open = true;
+            let target = crate::basement::circuit_position(0);
+            interact_at(&mut app, target - Vec3::Y * 1.65 + Vec3::Z * 1.5, target);
+            assert_eq!(
+                app.world()
+                    .resource::<crate::basement::BasementProgress>()
+                    .circuits[0],
+                interactive
+            );
+            assert!(app.world().resource::<Session>().prompt.contains("circuit"));
+            {
+                let mut basement = app
+                    .world_mut()
+                    .resource_mut::<crate::basement::BasementProgress>();
+                basement.map_known = true;
+                basement.map_open = true;
+            }
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(
+                app.world()
+                    .resource::<crate::basement::BasementProgress>()
+                    .map_open,
+                !interactive
+            );
+
+            let room = crate::basement::ROOMS[8].center();
+            interact_at(
+                &mut app,
+                room + Vec3::Z * 2.2,
+                room + Vec3::new(0.5, 0.47, 3.535),
+            );
+            let secret = app.world().resource::<crate::secrets::SecretProgress>();
+            assert_eq!(secret.dials, [u8::from(interactive), 0, 0]);
+            assert_eq!(secret.discovered, interactive);
+            assert!(
+                app.world()
+                    .resource::<Session>()
+                    .prompt
+                    .contains("pressure wheel")
+            );
+
+            app.world_mut().resource_mut::<Session>().outcome = Outcome::Caught;
+            press(&mut app, KeyCode::KeyR);
+            assert_eq!(
+                app.world().resource::<Session>().attempts,
+                if interactive { 2 } else { 1 }
+            );
+            let options = app.world().resource::<LaunchOptions>();
+            assert!(options.controls && options.showcase);
+        }
+    }
+
+    #[test]
+    fn diagnostic_isolation_preserves_authored_showcase_and_real_profile_retry() {
+        let (mut app, _) = object_input_app(LaunchOptions {
+            inspect: Some(Inspection::Basement),
+            controls: true,
+            showcase: true,
+            ..default()
+        });
+        press(&mut app, KeyCode::Tab);
+        let basement = app.world().resource::<crate::basement::BasementProgress>();
+        assert_eq!(basement.circuits, [true; 3]);
+        assert!(basement.map_known && basement.map_open);
+
+        {
+            let mut options = app.world_mut().resource_mut::<LaunchOptions>();
+            options.inspect = None;
+            options.profile_encounter = Some("diagnostic.csv".into());
+        }
+        app.world_mut().resource_mut::<Session>().outcome = Outcome::Caught;
+        press(&mut app, KeyCode::KeyR);
+        assert_eq!(app.world().resource::<Session>().attempts, 1);
+        app.init_resource::<crate::capture::RenderReadiness>()
+            .add_plugins(crate::performance::EncounterProfilePlugin);
+        app.update();
+        assert_eq!(app.world().resource::<Session>().attempts, 2);
+        assert!(app.world().resource::<Session>().outcome == Outcome::Exploring);
     }
 
     #[test]

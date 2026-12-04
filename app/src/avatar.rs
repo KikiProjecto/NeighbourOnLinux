@@ -454,9 +454,11 @@ fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
 
 pub(crate) fn visible(screen: AppScreen, options: &LaunchOptions, session: &Session) -> bool {
     screen == AppScreen::Gameplay
-        && !options.overview
-        && (options.inspect.is_none()
-            || matches!(options.inspect, Some(crate::Inspection::Equipment)))
+        // --view selects overview framing even for the dedicated equipment
+        // inspection. That one preset needs the real hand/tool hierarchy;
+        // every other overview or room inspection still hides the view model.
+        && (matches!(options.inspect, Some(crate::Inspection::Equipment))
+            || (!options.overview && options.inspect.is_none()))
         && !session.in_scene
         && session.outcome == Outcome::Exploring
 }

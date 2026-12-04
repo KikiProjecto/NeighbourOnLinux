@@ -189,6 +189,30 @@ impl WeatherState {
         (breeze + vortex).clamp_length_max(MAX_GUST)
     }
 
+    /// Mask hearing at the listener, using the same roofs as rain. A covered
+    /// listener retains a little weather noise rather than receiving the full
+    /// outdoor penalty. These are gameplay tuning values, independent of the
+    /// player's position, audio sliders and whether a sound voice is playing.
+    pub fn hearing_mask_at(
+        &self,
+        listener: Vec3,
+        solids: &[Aabb],
+        shelter: Option<&WeatherShelter>,
+    ) -> f32 {
+        if !listener.is_finite() || listener.abs().max_element() > 100_000. {
+            return 0.;
+        }
+        let strength = unit(self.rain) * 0.6 + unit(self.wind) * 0.15;
+        if strength == 0. {
+            return 0.;
+        }
+        let covered = shelter.map_or_else(
+            || sheltered_at(listener, solids),
+            |shelter| shelter.is_sheltered(listener, solids),
+        );
+        strength * if covered { 0.2 } else { 1. }
+    }
+
     pub(crate) fn sky_transmission(&self) -> f32 {
         (1. - unit(self.cloud_cover) * 0.48 - unit(self.rain) * 0.14 - unit(self.tornado) * 0.08)
             .clamp(0.3, 1.)
@@ -1368,6 +1392,102 @@ mod tests {
         let roofs = roof_surfaces(&plan);
         let porch = Vec3::new(0., 1.65, 10.3);
         assert!(roof_support(porch, 100., porch.y + 0.03, &roofs).unwrap() > 3.);
+    }
+
+    #[test]
+    fn hearing_mask_follows_listener_roofs_and_exposed_rooftops() {
+        let state = WeatherState {
+            rain: 1.,
+            wind: 1.,
+            ..default()
+        };
+        let ear = Vec3::Y * 1.65;
+        let roof = Aabb::from_center(Vec3::Y * 4., Vec3::new(8., 0.3, 6.));
+        let outdoor = state.hearing_mask_at(ear, &[], None);
+        let covered = state.hearing_mask_at(ear, &[roof], None);
+        assert_eq!(outdoor, 0.75);
+        assert!((covered - 0.15).abs() < 0.0001);
+        assert_eq!(state.hearing_mask_at(Vec3::Y * 5.8, &[roof], None), outdoor);
+        let slopes = WeatherShelter {
+            roofs: vec![RoofSurface::from_transform(
+                &Transform::from_xyz(0., 4., 0.)
+                    .with_rotation(Quat::from_rotation_z(0.25))
+                    .with_scale(Vec3::new(8., 0.24, 6.)),
+            )],
+        };
+        assert_eq!(state.hearing_mask_at(ear, &[], Some(&slopes)), covered);
+        assert_eq!(
+            state.hearing_mask_at(Vec3::new(10., 1.65, 0.), &[], Some(&slopes)),
+            outdoor
+        );
+        let plan = HousePlan::default();
+        let shelter = WeatherShelter::from_plan(&plan);
+        assert_eq!(
+            state.hearing_mask_at(Vec3::new(0., 1.65, 10.3), &plan.colliders, Some(&shelter)),
+            covered,
+            "the render-only porch roof also protects the listener"
+        );
+    }
+
+    #[test]
+    fn sheltered_listener_hears_ordinary_noise_while_storm_does_not_reveal_its_source() {
+        use crate::ai::{AlertState, Neighbor};
+
+        let state = WeatherState {
+            rain: 1.,
+            wind: 1.,
+            ..default()
+        };
+        let noise = Vec3::X * 10.;
+        let roof = Aabb::from_center(Vec3::Y * 4., Vec3::new(30., 0.3, 6.));
+        let mut neighbor = Neighbor::default();
+        neighbor.body.pos = Vec3::ZERO;
+        let initial_target = neighbor.target;
+        neighbor.set_hearing_mask(state.hearing_mask_at(neighbor.body.eye(), &[], None));
+        assert_eq!(
+            neighbor.target, initial_target,
+            "weather supplies no target"
+        );
+        neighbor.hear(noise, 14., &[]);
+        assert_eq!(neighbor.state, AlertState::Patrol);
+        assert_eq!(neighbor.target, initial_target);
+
+        neighbor.set_hearing_mask(state.hearing_mask_at(neighbor.body.eye(), &[roof], None));
+        neighbor.hear(noise, 14., &[roof]);
+        assert_eq!(neighbor.state, AlertState::Investigate);
+        assert_eq!(neighbor.target, noise);
+
+        neighbor.reset(None);
+        neighbor.body.pos = Vec3::ZERO;
+        neighbor.set_hearing_mask(state.hearing_mask_at(neighbor.body.eye(), &[], None));
+        neighbor.hear(noise, 26., &[]);
+        assert_eq!(neighbor.target, noise, "loud glass still carries outdoors");
+
+        neighbor.reset(None);
+        neighbor.body.pos = Vec3::ZERO;
+        let wall = Aabb::from_center(Vec3::new(5., 1.5, 0.), Vec3::new(0.2, 5., 8.));
+        neighbor.set_hearing_mask(state.hearing_mask_at(neighbor.body.eye(), &[wall], None));
+        neighbor.hear(noise, 26., &[wall]);
+        assert_eq!(neighbor.state, AlertState::Patrol, "walls still attenuate");
+    }
+
+    #[test]
+    fn hearing_mask_is_finite_bounded_and_clear_weather_stays_clear() {
+        let mut state = WeatherState::default();
+        let ear = Vec3::Y * 1.65;
+        let roof = Aabb::from_center(Vec3::Y * 4., Vec3::new(8., 0.3, 6.));
+        assert_eq!(state.hearing_mask_at(ear, &[roof], None), 0.);
+        for strength in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2., 0., 0.5, 2.] {
+            state.rain = strength;
+            state.wind = strength;
+            for solids in [&[][..], &[roof][..]] {
+                let mask = state.hearing_mask_at(ear, solids, None);
+                assert!(mask.is_finite() && (0.0..=0.75).contains(&mask));
+            }
+        }
+        for invalid in [Vec3::NAN, Vec3::INFINITY, Vec3::splat(100_001.)] {
+            assert_eq!(state.hearing_mask_at(invalid, &[], None), 0.);
+        }
     }
 
     #[test]

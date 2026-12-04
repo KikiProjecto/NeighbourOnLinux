@@ -445,6 +445,7 @@ mod tests {
         let mut plan = HousePlan {
             pieces: vec![],
             colliders: vec![],
+            sight_transmitting: vec![],
             rooms: vec![],
             navigation: vec![],
             patrol: vec![],

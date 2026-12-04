@@ -424,6 +424,7 @@ fn greenhouse(h: &mut HousePlan) {
         Vec3::new(-1., 1.7, -28.),
         Vec3::new(16., 3.4, 10.),
     );
+    let glazing_start = h.colliders.len();
     wall_z(
         h,
         "Nursery south glazing",
@@ -465,6 +466,10 @@ fn greenhouse(h: &mut HousePlan) {
         0.15,
         Glass,
     );
+    // Only the glazing authored above transmits sight. Register its exact
+    // physical bounds before adding opaque mullions and the other fixtures.
+    h.sight_transmitting
+        .extend_from_slice(&h.colliders[glazing_start..]);
     for x in [-9., -6., -3., 0., 3.5, 7.] {
         h.block(
             "Nursery rear mullion",
@@ -1923,9 +1928,11 @@ fn navigation(h: &mut HousePlan) {
 mod tests {
     use super::*;
     use crate::{
+        ai::{AlertState, Neighbor},
+        glass::GlassState,
         player::{MoveInput, PLAYER_HALF_WIDTH, Player, STAND_HEIGHT},
         props::PropKind,
-        world::segment_hit,
+        world::{CollisionWorld, line_of_sight, segment_hit},
     };
 
     fn node_at(plan: &HousePlan, point: Vec3) -> usize {
@@ -1944,6 +1951,144 @@ mod tests {
             .iter()
             .position(|piece| piece.name == "Service garden gateway post")
             .expect("service geometry must be appended to the house")
+    }
+
+    #[test]
+    fn static_optical_registration_contains_only_the_nine_authored_nursery_glazing_solids() {
+        let plan = HousePlan::default();
+        let glazing: Vec<_> = plan
+            .pieces
+            .iter()
+            .filter(|piece| {
+                matches!(
+                    piece.name,
+                    "Nursery south glazing"
+                        | "Nursery west glazing"
+                        | "Nursery north glazing"
+                        | "Nursery east glazing"
+                        | "Nursery greenhouse glass roof"
+                )
+            })
+            .map(|piece| Aabb::from_center(piece.transform.translation, piece.transform.scale))
+            .collect();
+        assert_eq!(glazing.len(), 9);
+        assert_eq!(plan.sight_transmitting, glazing);
+        let glass = GlassState::from_plan(&plan);
+        for bounds in &glazing {
+            assert_eq!(
+                plan.colliders
+                    .iter()
+                    .filter(|solid| *solid == bounds)
+                    .count(),
+                1
+            );
+            assert!(glass.panes().iter().all(|pane| pane.bounds != *bounds));
+        }
+    }
+
+    #[test]
+    fn actual_nursery_transmits_sight_both_ways_but_blocks_bodies_reach_sound_and_breaking() {
+        let plan = HousePlan::default();
+        let collision = CollisionWorld {
+            solids: plan.colliders.clone(),
+            sight_transmitting: plan.sight_transmitting.clone(),
+            static_count: plan.colliders.len(),
+            ..default()
+        };
+        let mut glass = GlassState::from_plan(&plan);
+        for (name, normal) in [
+            ("Nursery north glazing", Vec3::Z),
+            ("Nursery east glazing", Vec3::X),
+        ] {
+            let piece = plan.pieces.iter().find(|piece| piece.name == name).unwrap();
+            let point = piece.transform.translation.with_y(1.65);
+            for side in [-1., 1.] {
+                let from = point + normal * (1.5 * side);
+                let to = point - normal * (1.5 * side);
+                let forward = -normal * side;
+                assert!(collision.visible(from, to), "{name}, side={side}");
+                assert!(!line_of_sight(from, to, &collision.solids));
+                let mut player = Player::new(from.with_y(0.005));
+                assert!(
+                    !collision
+                        .solids
+                        .iter()
+                        .any(|solid| player.aabb().overlaps(solid))
+                );
+                player.translate(to - from, &collision.solids, 0.);
+                assert!((player.pos - point).dot(normal) * side > PLAYER_HALF_WIDTH);
+                assert!(
+                    !collision
+                        .solids
+                        .iter()
+                        .any(|solid| player.aabb().overlaps(solid))
+                );
+
+                let target = Player::new(to.with_y(0.005));
+                let mut neighbor = Neighbor::default();
+                neighbor.body.pos = from.with_y(0.005);
+                neighbor.facing = forward;
+                neighbor.tick(1. / 60., &target, &plan, &collision);
+                assert!(neighbor.awareness > 0., "{name}, side={side}");
+                let movement = target.pos - neighbor.body.pos;
+                neighbor.body.translate(movement, &collision.solids, 0.26);
+                assert!((neighbor.body.pos - point).dot(normal) * side > PLAYER_HALF_WIDTH);
+
+                let mut listener = Neighbor::default();
+                listener.body.pos = from.with_y(0.005);
+                listener.hear(target.pos, 6., &collision.solids);
+                assert_eq!(listener.state, AlertState::Patrol);
+                listener.hear(target.pos, 6., &[]);
+                assert_eq!(listener.state, AlertState::Investigate);
+
+                // Close enough for a catch or E reach in open air. Sight must
+                // not grant either action through the intact nursery wall.
+                let near_target = Player::new((point + forward * 0.6).with_y(0.005));
+                let mut near = Neighbor::default();
+                near.body.pos = (point - forward * 0.6).with_y(0.005);
+                near.body.yaw = (-forward.x).atan2(-forward.z);
+                near.facing = forward;
+                assert!(crate::game::can_interact(
+                    &near.body,
+                    near_target.eye(),
+                    &[]
+                ));
+                assert!(!crate::game::can_interact(
+                    &near.body,
+                    near_target.eye(),
+                    &collision.solids
+                ));
+                assert!(!near.tick(1. / 60., &near_target, &plan, &collision));
+                assert!(near.awareness > 0.);
+                assert!(
+                    glass
+                        .shatter_sweep(
+                            ItemKind::Box,
+                            from,
+                            to,
+                            Vec3::splat(0.32),
+                            forward * 18.,
+                            &collision.solids,
+                        )
+                        .is_none()
+                );
+            }
+        }
+        assert!(glass.snapshot().broken.is_empty());
+        for (name, normal) in [
+            ("Nursery rear mullion", Vec3::Z),
+            ("Garage west wall", Vec3::X),
+        ] {
+            let piece = plan.pieces.iter().find(|piece| piece.name == name).unwrap();
+            let bounds = Aabb::from_center(piece.transform.translation, piece.transform.scale);
+            assert!(!collision.sight_transmitting.contains(&bounds));
+            for side in [-1., 1.] {
+                let from = piece.transform.translation + normal * (1.5 * side);
+                let to = piece.transform.translation - normal * (1.5 * side);
+                assert!(!collision.visible(from, to), "opaque {name}, side={side}");
+                assert!(!line_of_sight(from, to, &collision.solids));
+            }
+        }
     }
 
     #[test]

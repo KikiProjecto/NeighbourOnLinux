@@ -234,16 +234,20 @@ impl GlassState {
         Some(pane)
     }
 
-    /// Idempotent overlay; keep loose objects outside the static prefix.
+    /// Idempotent front-pane overlay; preserve registered static glazing and
+    /// keep loose objects outside the static prefix.
     pub(crate) fn apply_colliders(&self, collision: &mut CollisionWorld) {
         collision.solids.truncate(collision.static_count);
         collision
             .solids
             .retain(|solid| !self.panes.iter().any(|pane| pane.bounds == *solid));
-        collision.sight_transmitting = self.intact_bounds().collect();
         collision
-            .solids
-            .extend_from_slice(&collision.sight_transmitting);
+            .sight_transmitting
+            .retain(|bounds| !self.panes.iter().any(|pane| pane.bounds == *bounds));
+        for bounds in self.intact_bounds() {
+            collision.solids.push(bounds);
+            collision.sight_transmitting.push(bounds);
+        }
         collision.static_count = collision.solids.len();
         collision
             .solids
@@ -718,7 +722,8 @@ mod tests {
     fn default_and_broken_overlays_are_idempotent_and_preserve_fixture_indices() {
         let plan = HousePlan::default();
         let before = plan.pieces.len();
-        let glass = GlassState::from_plan(&plan);
+        let mut glass = GlassState::from_plan(&plan);
+        glass.synchronize_attempt(1);
         assert!(!glass.panes.is_empty());
         assert!(
             glass
@@ -727,24 +732,107 @@ mod tests {
                 .all(|pane| center(*pane).x.abs() >= 2. && center(*pane).y < 18.)
         );
         let pane = front_pane(&glass);
+        let assert_nursery = |collision: &CollisionWorld| {
+            assert!(!plan.sight_transmitting.is_empty());
+            for bounds in &plan.sight_transmitting {
+                assert_eq!(
+                    collision
+                        .sight_transmitting
+                        .iter()
+                        .filter(|other| *other == bounds)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    collision
+                        .solids
+                        .iter()
+                        .filter(|solid| *solid == bounds)
+                        .count(),
+                    1
+                );
+            }
+        };
         let mut collision = CollisionWorld::default();
         crate::game::rebuild_static_collisions(&plan, &PuzzleProgress::default(), &mut collision);
+        assert_eq!(collision.sight_transmitting, plan.sight_transmitting);
         let base = collision.static_count;
-        append_colliders(&plan, &GlassSnapshot::default(), &mut collision);
-        append_colliders(&plan, &GlassSnapshot::default(), &mut collision);
+        let mut world = World::new();
+        let loose = world.spawn_empty().id();
+        let loose_bounds = Aabb::from_center(Vec3::new(50., 1., 50.), Vec3::splat(0.64));
+        collision.loose_boxes.push((loose, loose_bounds));
+        collision.solids.push(loose_bounds);
+        for _ in 0..3 {
+            append_colliders(&plan, &GlassSnapshot::default(), &mut collision);
+            assert_nursery(&collision);
+            assert_eq!(collision.solids.len(), collision.static_count + 1);
+            assert_eq!(collision.solids.last(), Some(&loose_bounds));
+        }
         assert_eq!(collision.static_count, base + glass.panes.len());
-        assert_eq!(collision.sight_transmitting.len(), glass.panes.len());
-        append_colliders(
-            &plan,
-            &GlassSnapshot {
-                broken: vec![pane.id],
-            },
-            &mut collision,
+        assert_eq!(
+            collision.sight_transmitting.len(),
+            plan.sight_transmitting.len() + glass.panes.len()
         );
+        glass.shatter(pane.id, Vec3::Z).unwrap();
+        let broken = glass.snapshot();
+        broken.validate(&plan).unwrap();
+        for _ in 0..3 {
+            append_colliders(&plan, &broken, &mut collision);
+            glass.apply_colliders(&mut collision);
+            assert_nursery(&collision);
+            assert_eq!(collision.solids.len(), collision.static_count + 1);
+            assert_eq!(collision.solids.last(), Some(&loose_bounds));
+        }
         assert_eq!(collision.static_count, base + glass.panes.len() - 1);
-        assert_eq!(collision.sight_transmitting.len(), glass.panes.len() - 1);
+        assert_eq!(
+            collision.sight_transmitting.len(),
+            plan.sight_transmitting.len() + glass.panes.len() - 1
+        );
         assert!(!collision.sight_transmitting.contains(&pane.bounds));
         assert!(!collision.solids.contains(&pane.bounds));
+
+        // Checkpoint append follows a fresh static rebuild as keyed gates
+        // change. Each rebuild must restore the nursery before the overlay.
+        for open in [true, false, true] {
+            let progress = PuzzleProgress {
+                basement_open: open,
+                archive_open: open,
+                greenhouse_open: open,
+                tower_open: open,
+                ..default()
+            };
+            crate::game::rebuild_static_collisions(&plan, &progress, &mut collision);
+            assert_eq!(collision.sight_transmitting, plan.sight_transmitting);
+            let base = collision.static_count;
+            append_colliders(&plan, &broken, &mut collision);
+            glass.apply_colliders(&mut collision);
+            assert_nursery(&collision);
+            assert_eq!(collision.static_count, base + glass.panes.len() - 1);
+            assert_eq!(collision.solids.len(), collision.static_count);
+            assert!(!collision.solids.contains(&pane.bounds));
+        }
+
+        glass.restore(&broken, 7).unwrap();
+        glass.synchronize_attempt(7);
+        rebuild_static_collisions_with_glass(
+            &plan,
+            &PuzzleProgress::default(),
+            &mut collision,
+            Some(&glass),
+        );
+        assert_nursery(&collision);
+        assert!(!collision.solids.contains(&pane.bounds));
+        glass.synchronize_attempt(8);
+        glass.apply_colliders(&mut collision);
+        append_colliders(&plan, &GlassSnapshot::default(), &mut collision);
+        assert_nursery(&collision);
+        assert_eq!(collision.static_count, base + glass.panes.len());
+        assert_eq!(
+            collision.sight_transmitting.len(),
+            plan.sight_transmitting.len() + glass.panes.len()
+        );
+        assert!(collision.solids.contains(&pane.bounds));
+        assert!(collision.sight_transmitting.contains(&pane.bounds));
         assert_eq!(before, plan.pieces.len());
     }
 

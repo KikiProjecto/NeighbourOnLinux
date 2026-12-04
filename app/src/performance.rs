@@ -22,6 +22,7 @@ impl Plugin for EncounterProfilePlugin {
                 PreUpdate,
                 replay
                     .after(bevy::input::InputSystems)
+                    .after(GameSet::InputIsolation)
                     .before(GameSet::Controls),
             )
             .add_systems(Last, finish_frame);

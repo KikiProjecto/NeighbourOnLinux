@@ -213,6 +213,9 @@ pub struct NavNode {
 pub struct HousePlan {
     pub pieces: Vec<Piece>,
     pub colliders: Vec<Aabb>,
+    /// Exact authored static glazing bounds. These transmit sight while
+    /// remaining solid for movement, action reach and acoustic queries.
+    pub sight_transmitting: Vec<Aabb>,
     pub rooms: Vec<Room>,
     pub navigation: Vec<NavNode>,
     pub patrol: Vec<usize>,
@@ -224,6 +227,7 @@ impl Default for HousePlan {
         let mut plan = Self {
             pieces: vec![],
             colliders: vec![],
+            sight_transmitting: vec![],
             rooms: vec![],
             navigation: vec![],
             patrol: vec![],
@@ -382,15 +386,15 @@ fn nav_distance(a: Vec3, b: Vec3) -> f32 {
 #[derive(Resource, Default)]
 pub struct CollisionWorld {
     pub solids: Vec<Aabb>,
-    /// Exact bounds from the known intact pane list, never inferred from size
-    /// or coordinates. Rebuilt together with the physical glass overlay.
+    /// Exact registered static glazing and intact front-pane bounds, never
+    /// inferred from paint, size or coordinates.
     pub sight_transmitting: Vec<Aabb>,
     pub static_count: usize,
     pub loose_boxes: Vec<(Entity, Aabb)>,
 }
 impl CollisionWorld {
-    /// Optical visibility uses the pane identities installed by the glass overlay.
-    /// Those panes remain solid for movement, action reach and acoustic queries.
+    /// Registered glazing transmits optical visibility while remaining solid
+    /// for movement, action reach and acoustic queries.
     pub fn visible(&self, from: Vec3, to: Vec3) -> bool {
         clear_segment(from, to, &self.solids, |bounds| {
             !self.sight_transmitting.contains(bounds)

@@ -1012,13 +1012,33 @@ mod tests {
 
     #[test]
     fn actual_camera_transform_and_visibility_pipeline_extracts_hands_and_both_tools() {
-        let (mut app, player, camera) = equipment_app(LaunchOptions {
-            inspect: Some(Inspection::Equipment),
-            showcase: true,
-            screenshot: Some("equipment.png".into()),
-            start_hour: 21.,
-            ..default()
-        });
+        // Exercise the real CLI path: --view also enables overview framing.
+        // Hand-built options without that flag previously missed the native
+        // capture's entirely hidden hand and tool hierarchy.
+        let (options, _) = crate::parse_args(
+            [
+                "--view",
+                "equipment",
+                "--showcase",
+                "--screenshot",
+                "equipment.png",
+                "--time",
+                "21",
+                "--quiet",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(options.overview);
+        let capture_fov = crate::game::camera_fov(&options);
+        assert_eq!(capture_fov, 75_f32.to_radians());
+        let (mut app, player, camera) = equipment_app(options);
+        if let Projection::Perspective(projection) =
+            &mut *app.world_mut().get_mut::<Projection>(camera).unwrap()
+        {
+            projection.fov = capture_fov;
+        }
         let camera_pose =
             Transform::from_xyz(-2., 1.65, 16.).looking_at(Vec3::new(-2., 3., -2.), Vec3::Y);
         *app.world_mut().get_mut::<Transform>(camera).unwrap() = camera_pose;
@@ -1085,7 +1105,7 @@ mod tests {
         }
         assert!(
             canopy && body && flame,
-            "canopy, lighter and flame must be in frame"
+            "canopy, lighter and flame must be in frame: canopy={canopy}, body={body}, flame={flame}"
         );
         app.world_mut().resource_mut::<Session>().in_scene = true;
         app.update();
@@ -1415,9 +1435,10 @@ mod tests {
         assert!(
             roots(&mut app)
                 .iter()
-                .all(|(_, v)| *v == Visibility::Hidden)
+                .all(|(_, v)| *v == Visibility::Inherited),
+            "the real --view equipment CLI includes overview"
         );
-        app.world_mut().resource_mut::<LaunchOptions>().overview = false;
+        assert!(light(&mut app).intensity > 0.);
         app.world_mut().resource_mut::<Session>().in_scene = true;
         app.update();
         assert!(
